@@ -15,7 +15,36 @@ function thumbnail(canvas) {
 
 // Cache compressed previews only for this dialog's lifetime. Prioritize the
 // active page, with at most one full-resolution render outstanding.
-export function openGallery({ items, render, edit, errors = [] }) {
+const statuses = {
+  pending: "待审核",
+  approved: "已通过",
+  rejected: "已驳回",
+  excluded: "已排除",
+};
+const shortcuts = { p: "pending", a: "approved", r: "rejected", x: "excluded" };
+export function openGallery({
+  items,
+  render,
+  edit,
+  errors = [],
+  getStatus,
+  setStatus,
+  presetNames = [],
+  applyPreset,
+}) {
+  const selected = new Set();
+  const local = new Map();
+  const status = (item) => getStatus?.(item) || local.get(item) || "pending";
+  const mark = (item, value) => {
+    local.set(item, value);
+    setStatus?.(item, value);
+  };
+  const revisions = new Map();
+  let subset = [],
+    compareItem,
+    request,
+    originalURL;
+
   const dialog = document.createElement("dialog");
   dialog.className = "pic-gallery";
   dialog.setAttribute("aria-label", "批量预览");
@@ -28,13 +57,159 @@ export function openGallery({ items, render, edit, errors = [] }) {
     <div class="gallery-bar">
       <button class="blue" type="button">检查全部</button>
       <label><input type="checkbox">仅看异常</label>
-      <span>点击图片返回编辑</span>
+      <select aria-label="审核状态"><option value="">全部状态</option></select>
+      <input type="search" aria-label="搜索图片" placeholder="搜索 SKU、文件名、方案">
+      <span>点击图片编辑 · 左右键翻页</span>
+    </div>
+    <div class="gallery-bar review-bar">
+      <label><input type="checkbox" class="page-check">本页</label>
+      <button class="select-filtered">全选筛选结果</button>
+      <span class="selected-count"></span>
+      <button class="clear-selection">清空</button>
+      <div class="review-actions"></div>
+      <select aria-label="批量方案"><option value="">选择方案</option></select>
+      <button class="apply-preset">应用方案</button>
     </div>
     <details hidden><summary></summary><div></div></details>
     <div class="gallery-grid"></div>
     <div class="gallery-pages"><button type="button">上一页</button><span></span><button type="button">下一页</button></div>
   `;
-  const [close, check, prev, next] = dialog.querySelectorAll("button");
+  const [close, check] = dialog.querySelectorAll("button");
+  const [prev, next] = dialog.querySelectorAll(".gallery-pages button");
+  const [state, preset] = dialog.querySelectorAll("select");
+  const query = dialog.querySelector("[type=search]");
+  const selectPage = dialog.querySelector(".page-check");
+  const selectFiltered = dialog.querySelector(".select-filtered");
+  const clear = dialog.querySelector(".clear-selection");
+  const apply = dialog.querySelector(".apply-preset");
+  for (const name of presetNames) preset.add(new Option(name, name));
+  preset.hidden = apply.hidden = !presetNames.length || !applyPreset;
+  for (const [key, text] of Object.entries(statuses))
+    state.add(new Option(text, key));
+  const actions = dialog.querySelector(".review-actions");
+  const compare = document.createElement("dialog");
+  compare.className = "pic-compare";
+  compare.setAttribute("aria-label", "原图与成品对比");
+  compare.innerHTML = `<div class="compare-top"><strong></strong><button>关闭对比</button></div>
+    <div class="compare-pair"><div>原图<img alt="原图"></div><div>处理后<div class="compare-result"></div></div></div>
+    <div class="compare-notes"></div>
+    <div class="compare-top"><button>← 上一张</button><div class="review-actions"></div><button>下一张 →</button></div>`;
+  const [dismiss, back, forward] = compare.querySelectorAll("button");
+  const resultPane = compare.querySelector(".compare-result");
+  const notes = compare.querySelector(".compare-notes");
+  function clearCompare() {
+    if (originalURL) URL.revokeObjectURL(originalURL);
+    originalURL = null;
+    request = compareItem = null;
+    resultPane.replaceChildren();
+    compare.querySelector("img").removeAttribute("src");
+  }
+  function inspect(item) {
+    if (!item) return;
+    clearCompare();
+    compareItem = item;
+    compare.querySelector("strong").textContent =
+      item.p.files[item.i].name +
+      " · " +
+      (item.name || "默认方案") +
+      " · " +
+      statuses[status(item)];
+    const index = subset.indexOf(item);
+    back.disabled = index <= 0;
+    forward.disabled = index >= subset.length - 1;
+    originalURL = URL.createObjectURL(item.p.files[item.i]);
+    compare.querySelector("img").src = originalURL;
+    notes.textContent = "";
+    resultPane.textContent = "正在生成对比图…";
+    if (!compare.open) compare.showModal();
+    request = { item };
+    pump();
+  }
+  dismiss.onclick = () => compare.close();
+  compare.onclose = () => {
+    clearCompare();
+    pump();
+  };
+  back.onclick = () => inspect(subset[subset.indexOf(compareItem) - 1]);
+  forward.onclick = () => inspect(subset[subset.indexOf(compareItem) + 1]);
+  function setReview(value) {
+    if (compare.open) {
+      const item = compareItem;
+      const following = subset[subset.indexOf(item) + 1];
+      mark(item, value);
+      selected.delete(item);
+      update();
+      if (following && subset.includes(following)) inspect(following);
+      else compare.close();
+    } else {
+      for (const item of selected) mark(item, value);
+      selected.clear();
+      update();
+    }
+    pump();
+  }
+  for (const [key, value] of Object.entries(shortcuts)) {
+    for (const target of [actions, compare.querySelector(".review-actions")]) {
+      const button = document.createElement("button");
+      button.textContent =
+        {
+          pending: "待审",
+          approved: "通过",
+          rejected: "驳回",
+          excluded: "排除",
+        }[value] +
+        " " +
+        key.toUpperCase();
+      button.dataset.review = value;
+      button.onclick = () => setReview(value);
+      target.append(button);
+    }
+  }
+  function keys(e) {
+    if (
+      e.altKey ||
+      e.ctrlKey ||
+      e.metaKey ||
+      e.target.matches("select,input[type=search]")
+    )
+      return;
+    const value = shortcuts[e.key.toLowerCase()];
+    if (e.key === "ArrowLeft") (compare.open ? back : prev).click();
+    else if (e.key === "ArrowRight") (compare.open ? forward : next).click();
+    else if (value && (compare.open || selected.size)) {
+      if (!e.repeat) setReview(value);
+    } else return;
+    e.preventDefault();
+  }
+  compare.onkeydown = dialog.onkeydown = keys;
+  selectPage.onchange = () => {
+    for (const item of cards.keys())
+      selectPage.checked ? selected.add(item) : selected.delete(item);
+    update();
+  };
+  selectFiltered.onclick = () => {
+    for (const item of subset) selected.add(item);
+    update();
+  };
+  clear.onclick = () => {
+    selected.clear();
+    update();
+  };
+  preset.onchange = () => update();
+  apply.onclick = () => {
+    const chosen = Array.from(selected);
+    if (!chosen.length || !preset.value) return;
+    applyPreset(chosen, preset.value);
+    for (const item of chosen) {
+      mark(item, "pending");
+      revisions.set(item, (revisions.get(item) || 0) + 1);
+      results.delete(item);
+    }
+    selected.clear();
+    cards.clear();
+    navigate(page);
+  };
+
   const filter = dialog.querySelector("input");
   const output = dialog.querySelector("output");
   const grid = dialog.querySelector(".gallery-grid");
@@ -69,7 +244,19 @@ export function openGallery({ items, render, edit, errors = [] }) {
     note.textContent = result.warnings.join(" · ");
   }
   function makeCard(item) {
+    const wrap = document.createElement("div");
+    wrap.className = "review-card";
+    wrap.innerHTML =
+      '<div class="review-row"><label><input type="checkbox"><span></span></label><button>对比</button></div>';
+    const pick = wrap.querySelector("input");
+    pick.setAttribute("aria-label", "选择 " + item.p.files[item.i].name);
+    pick.onchange = () => {
+      pick.checked ? selected.add(item) : selected.delete(item);
+      update();
+    };
+    wrap.querySelector("button").onclick = () => inspect(item);
     const card = document.createElement("button");
+    wrap.append(card);
     card.type = "button";
     card.innerHTML = `<span class="gallery-box"></span><strong></strong><span class="gallery-rule"></span><span class="gallery-note"></span>`;
     const file = item.p.files[item.i].name;
@@ -82,11 +269,21 @@ export function openGallery({ items, render, edit, errors = [] }) {
       edit(item);
     };
     fill(card, item);
-    return card;
+    return wrap;
   }
   function update() {
     const issues = items.filter((item) => results.get(item)?.warnings.length);
-    const subset = filter.checked ? issues : items;
+    const term = query.value.trim().toLowerCase();
+    subset = (filter.checked ? issues : items).filter(
+      (item) =>
+        (!state.value || status(item) === state.value) &&
+        (!term ||
+          [item.name, item.p.data.SKU, item.p.files[item.i].name]
+            .join(" ")
+            .toLowerCase()
+            .includes(term)),
+    );
+
     const pages = Math.max(1, Math.ceil(subset.length / PAGE_SIZE));
     page = Math.min(page, pages - 1);
     const visible = subset.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
@@ -105,11 +302,14 @@ export function openGallery({ items, render, edit, errors = [] }) {
     next.disabled = page + 1 >= pages;
     if (!visible.length) {
       cards.clear();
-      grid.textContent = !items.length
-        ? "没有可预览的图片"
-        : check.disabled
-          ? "未发现异常"
-          : "已检查的图片暂无异常，可继续检查全部。";
+      grid.textContent =
+        state.value || term
+          ? "当前筛选条件下没有图片"
+          : !items.length
+            ? "没有可预览的图片"
+            : check.disabled
+              ? "未发现异常"
+              : "已检查的图片暂无异常，可继续检查全部。";
     } else if (
       visible.length !== cards.size ||
       visible.some((item) => !cards.has(item))
@@ -118,29 +318,63 @@ export function openGallery({ items, render, edit, errors = [] }) {
       for (const item of visible) cards.set(item, makeCard(item));
       grid.replaceChildren(...cards.values());
     }
+    let count = 0;
+    for (const [item, card] of cards) {
+      const on = selected.has(item);
+      if (on) count++;
+      card.querySelector("input").checked = on;
+      card.classList.toggle("picked", on);
+      card.dataset.status = status(item);
+      card.querySelector(".review-row span").textContent =
+        statuses[status(item)];
+    }
+    selectPage.checked = count > 0 && count === cards.size;
+    selectPage.indeterminate = count > 0 && count < cards.size;
+    selectPage.disabled = !cards.size;
+    selectFiltered.disabled = !subset.length;
+    clear.disabled = !selected.size;
+    for (const button of actions.children) button.disabled = !selected.size;
+    apply.disabled = !selected.size || !preset.value;
+    dialog.querySelector(".selected-count").textContent =
+      "已选 " + selected.size + " / " + subset.length + " 张";
   }
   async function pump() {
-    if (busy || !dialog.open || paused) return;
+    if (busy || !dialog.open || (!request && (paused || compare.open))) return;
+    const inspectRequest = request;
+    request = null;
     const item =
+      inspectRequest?.item ||
       Array.from(cards.keys()).find((it) => !results.has(it)) ||
       (all && items.find((it) => !results.has(it)));
     if (!item) return;
     busy = true;
+    const revision = revisions.get(item);
     const box = cards.get(item)?.querySelector(".gallery-box");
-    if (box) box.textContent = "正在处理…";
+    if (box && !results.has(item)) box.textContent = "正在处理…";
     let canvas, result;
     try {
       const rendered = await render(item);
       canvas = rendered.canvas;
       if (!dialog.open) return;
       result = { src: thumbnail(canvas), warnings: rendered.warnings || [] };
+      if (inspectRequest && compare.open && compareItem === item && !request) {
+        resultPane.replaceChildren(canvas);
+        canvas = null;
+        notes.textContent = result.warnings.join(" · ");
+      }
     } catch (err) {
       result = { warnings: [err?.message || "图片无法处理"] };
+      if (inspectRequest && compare.open && compareItem === item && !request)
+        resultPane.textContent = result.warnings[0];
     } finally {
       if (canvas) canvas.width = 0;
       busy = false;
     }
     if (!dialog.open) return;
+    if (revisions.get(item) !== revision) {
+      setTimeout(pump, 0);
+      return;
+    }
     results.set(item, result);
     if (cards.has(item)) fill(cards.get(item), item);
     update();
@@ -162,14 +396,23 @@ export function openGallery({ items, render, edit, errors = [] }) {
   };
   prev.onclick = () => navigate(page - 1);
   next.onclick = () => navigate(page + 1);
-  filter.onchange = () => navigate(0);
+  filter.onchange =
+    state.onchange =
+    query.oninput =
+      () => {
+        selected.clear();
+        navigate(0);
+      };
   close.onclick = () => dialog.close();
   dialog.onclose = () => {
+    if (compare.open) compare.close();
+    clearCompare();
+    compare.remove();
     results.clear();
     cards.clear();
     dialog.remove();
   };
-  document.body.append(dialog);
+  document.body.append(dialog, compare);
   dialog.showModal();
   navigate(0);
   return dialog;
