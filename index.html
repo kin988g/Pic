@@ -97,6 +97,10 @@
       </div>
       <div id="auto">
         <details open>
+          <summary>内置 CIKR 模板</summary>
+          <div id="templates"></div>
+        </details>
+        <details open>
           <summary>我的预设</summary>
           <div id="presets"></div>
         </details>
@@ -127,11 +131,13 @@
       </details>
       <div id="defaults">
         <div id="basic">
+          <article id="cleanup"></article>
           <article>
             <strong>画布与背景</strong>
             <label
               >输出尺寸<select id="size">
                 <option>1200</option>
+                <option>1024</option>
                 <option>800</option>
                 <option>1500</option>
                 <option>2000</option>
@@ -170,6 +176,13 @@
                 max="150"
                 value="40"
             /></label>
+            <label
+              >背景样式<select id="bgStyle">
+                <option value="solid">纯色背景</option>
+                <option value="radial-light">雾银径向渐变（CIKR 浅底）</option>
+                <option value="radial-dark">深石墨径向渐变（CIKR 深底）</option>
+              </select></label
+            >
             <div id="colors"></div>
             <label
               ><input type="checkbox" id="trim" />按可见主体居中并缩放</label

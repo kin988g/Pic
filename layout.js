@@ -35,9 +35,11 @@ function linesFor(ctx, text, width) {
   return lines;
 }
 
-export function fitText(ctx, text, font, width, height) {
+export function fitText(ctx, text, font, width, height, weight = "bold") {
+  const family =
+    weight === "bold" ? "sans-serif" : '"Segoe UI", system-ui, sans-serif';
   function layout(size) {
-    ctx.font = "bold " + size + "px sans-serif";
+    ctx.font = weight + " " + size + "px " + family;
     const lines = linesFor(ctx, text, width);
     return {
       size,
@@ -63,8 +65,8 @@ export function fitText(ctx, text, font, width, height) {
   }
   return result;
 }
-export function drawLines(ctx, layout, x, y, width) {
-  ctx.textAlign = "center";
+export function drawLines(ctx, layout, x, y, width, align = "center") {
+  ctx.textAlign = align;
   ctx.textBaseline = "middle";
   layout.lines.forEach((str, i) =>
     ctx.fillText(

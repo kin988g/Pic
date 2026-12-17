@@ -14,7 +14,7 @@ async function engine() {
   await worker.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT });
   return worker;
 }
-async function recognize(canvas, shared, oriented = false) {
+export async function recognize(canvas, shared, oriented = false) {
   const worker = shared || (await engine());
   try {
     const data = oriented

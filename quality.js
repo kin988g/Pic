@@ -12,7 +12,7 @@ export function inspect({ p, d, boxes = {}, canvas, expand }) {
     if (x < -0.5 || y < -0.5 || x + w > width + 0.5 || y + h > height + 0.5)
       warnings.add(label + "超出画布，可能被裁切");
   }
-  function text(label, template, font, limit, maxHeight) {
+  function text(label, template, font, limit, maxHeight, weight) {
     if (!template) return;
     for (const [, key] of template.matchAll(/\{([^{}]+)\}/g)) {
       if (key === "序号") continue;
@@ -26,7 +26,7 @@ export function inspect({ p, d, boxes = {}, canvas, expand }) {
     ctx.save();
     try {
       if (maxHeight) {
-        const fitted = fitText(ctx, value, font, limit, maxHeight);
+        const fitted = fitText(ctx, value, font, limit, maxHeight, weight);
         if (fitted.size < font * 0.95)
           warnings.add(label + "较长，字号已自动缩小");
         if (fitted.height > maxHeight + 0.5 || fitted.width > limit + 0.5)
@@ -63,6 +63,7 @@ export function inspect({ p, d, boxes = {}, canvas, expand }) {
           width * layer.font,
           width * (layer.width ?? 0.9),
           height * 0.5,
+          layer.weight,
         );
     });
   if (enabled("ocr"))

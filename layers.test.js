@@ -84,3 +84,53 @@ test("rotated shape bounding box", async () => {
   );
   assert.deepEqual(boxes.extra0.map(Math.round), [45, 35, 10, 30]);
 });
+test("left-aligned text weight and thin divider shapes", async () => {
+  const boxes = {};
+  const calls = [];
+  const ctx = {
+    save() {},
+    restore() {},
+    fillRect(...args) {
+      calls.push(["rect", ...args]);
+    },
+    fillText(str, x) {
+      calls.push(["text", str, x, ctx.textAlign, ctx.font]);
+    },
+    measureText() {
+      return { width: 30 };
+    },
+  };
+  await drawLayers(
+    ctx,
+    100,
+    [
+      {
+        type: "text",
+        text: "Title",
+        align: "left",
+        weight: "900",
+        x: 0.5,
+        y: 0.2,
+        width: 0.8,
+        font: 0.08,
+      },
+      {
+        type: "shape",
+        x: 0.5,
+        y: 0.3,
+        width: 0.875,
+        height: 0.002,
+      },
+    ],
+    (s) => s,
+    boxes,
+  );
+  assert.equal(calls[0][0], "text");
+  assert.equal(Math.round(calls[0][2]), 10);
+  assert.equal(calls[0][3], "left");
+  assert.match(calls[0][4], /^900 /);
+  assert.equal(Math.round(boxes.extra0[0]), 10);
+  assert.equal(Math.round(boxes.extra0[2]), 30);
+  assert.equal(calls[1][0], "rect");
+  assert.ok(calls[1][4] < 1);
+});

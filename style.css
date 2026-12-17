@@ -282,11 +282,40 @@ dialog::backdrop {
   font-weight: 600;
   cursor: pointer;
 }
-#presets {
+#presets,
+#templates {
   display: grid;
   gap: 9px;
   margin-top: 12px;
   font-size: 13px;
+}
+.template-list {
+  display: grid;
+  gap: 8px;
+}
+.template-card {
+  display: grid;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fafbfd;
+}
+.template-card strong {
+  font-size: 13px;
+}
+.template-card small {
+  background: transparent;
+  padding: 0;
+  line-height: 1.4;
+}
+.template-actions {
+  display: flex;
+  gap: 6px;
+}
+#rules #templates button {
+  padding: 6px 10px;
+  font-size: 12px;
 }
 #defaults[inert] {
   opacity: 0.55;
@@ -623,4 +652,96 @@ body:has(#welcome:not([hidden])) header :is(#gallery, #scope, #save) {
 #welcome #photoError {
   color: #b32828;
   margin: 0;
+}
+#cleanup .cleanup-actions,
+#cleanup .cleanup-quick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+#cleanup .cleanup-actions button,
+#cleanup .cleanup-quick button {
+  padding: 6px 9px;
+  font-size: 12px;
+}
+#cleanup .cleanup-crop {
+  padding: 8px 0 0;
+  border-top: 1px solid var(--line);
+}
+#cleanup .cleanup-crop-grid {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+}
+#cleanup .cleanup-crop-grid label {
+  font-size: 12px;
+  gap: 6px;
+}
+#cleanup .cleanup-crop-grid span {
+  min-width: 32px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: #57647c;
+}
+#cleanup .cleanup-list {
+  display: grid;
+  gap: 5px;
+  max-height: 150px;
+  overflow: auto;
+}
+#cleanup .cleanup-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  background: #f6f8fc;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 4px 8px;
+}
+#cleanup .cleanup-item label {
+  flex: 1;
+  min-width: 0;
+  gap: 6px;
+}
+#cleanup .cleanup-item span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#cleanup .cleanup-item button {
+  padding: 2px 7px;
+  font-size: 12px;
+}
+.cleanup-modal {
+  width: min(840px, 95vw);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 16px;
+}
+.cleanup-modal::backdrop {
+  background: rgba(15, 23, 42, 0.55);
+}
+.cleanup-modal .cm-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.cleanup-modal .cm-stage {
+  margin: 12px 0;
+  display: grid;
+  place-items: center;
+  background: #eef1f6;
+  border-radius: 10px;
+  padding: 10px;
+  max-height: 68vh;
+  overflow: auto;
+}
+.cleanup-modal canvas {
+  max-width: 100%;
+  height: auto;
+  cursor: crosshair;
+  border: 1px solid #cbd5e1;
+  background: white;
 }

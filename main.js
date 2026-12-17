@@ -138,18 +138,20 @@ function colors() {
   ]) {
     let b = button("colors", "", () => {
       bg = c;
+      $("bgStyle").value = "solid";
       colors();
       preview();
     });
     b.style.background = c;
     b.title = c;
-    b.classList.toggle("active", bg === c);
+    b.classList.toggle("active", bg === c && $("bgStyle").value === "solid");
   }
   let picker = document.createElement("input");
   picker.type = "color";
   picker.value = bg;
   picker.onchange = () => {
     bg = picker.value;
+    $("bgStyle").value = "solid";
     colors();
     preview();
   };
@@ -201,9 +203,22 @@ function removeBackground(ctx, w, h, diff) {
   ctx.putImageData(pixels, 0, 0);
 }
 import { setupDrag } from "./drag";
-import { setupOCR, drawOCR, normalizeOCR } from "./ocr";
+import { setupOCR, drawOCR, normalizeOCR, recognize } from "./ocr";
+import {
+  setupCleanup,
+  normalizeCleanup,
+  activeCleanup,
+  cleanupSignature,
+  cleanOriginal,
+  applyCleanupAlpha,
+} from "./cleanup";
 import { setupRules } from "./rules";
 import { setupPresets } from "./presets";
+import {
+  normalizeBgStyle,
+  drawBackground,
+  setupTemplates,
+} from "./templates";
 import {
   cutout,
   addWeights,
@@ -234,6 +249,12 @@ const tone = setupEnhance($("enhance"), preview, () =>
   decodePhoto(current.files[idx]),
 );
 const shadow = setupShadow($("shadow"), preview);
+const cleanup = setupCleanup(
+  $("cleanup"),
+  () => decodePhoto(current.files[idx]),
+  (canvas) => recognize(canvas),
+  preview,
+);
 const weightControls = ["weightsGet", "weightsClear", "weightsFile"];
 let shownDevice = null;
 async function describeWeights(message = "") {
@@ -297,12 +318,14 @@ function capture() {
   return {
     ...Object.fromEntries(keys.map((k) => [k, val(k)])),
     bg,
+    bgStyle: val("bgStyle"),
     cover: $("cover").checked,
     trim: $("trim").checked,
     hd: $("hd").checked,
     model: val("net"),
     shadow: shadow.get(),
     enhance: tone.get(),
+    cleanup: cleanup.get(),
     logoData,
     offset: drag.get(),
     ocr: ocr.get(),
@@ -345,6 +368,7 @@ function normalize(data) {
     ...out,
     offset,
     bg: data.bg,
+    bgStyle: normalizeBgStyle(data.bgStyle),
     logoData: data.logoData || "",
     cover: data.cover === true,
     trim: data.trim === true,
@@ -352,6 +376,7 @@ function normalize(data) {
     model: normalizeModel(data),
     shadow: normalizeShadow(data.shadow),
     enhance: normalizeEnhance(data.enhance),
+    cleanup: normalizeCleanup(data.cleanup),
     ocr: normalizeOCR(data.ocr),
     workflow: normalizeWorkflow(data.workflow),
     layers: normalizeLayers(data.layers),
@@ -391,12 +416,14 @@ function populate(value) {
   const data = normalize(value);
   for (const k of keys) $(k).value = data[k];
   bg = data.bg;
+  $("bgStyle").value = data.bgStyle;
   $("cover").checked = data.cover;
   $("trim").checked = data.trim;
   $("hd").checked = data.hd;
   tone.set(data.enhance);
   $("net").value = data.model;
   shadow.set(data.shadow);
+  cleanup.set(data.cleanup);
   updateLogo(data.logoData);
   drag.set(data.offset);
   ocr.set(data.ocr);
@@ -424,6 +451,9 @@ const getPresets = setupPresets(
   },
   normalize,
 );
+setupTemplates($("templates"), capture, apply, (name, settings) =>
+  getPresets.save(name, settings),
+);
 routes = setupRules($("routes"), getPresets, () => {
   invalidateRoutes();
   preview();
@@ -432,132 +462,179 @@ function isAI(d) {
   return d.mode === "ai" || d.mode === "kit";
 }
 const diagnostics = new WeakMap();
-async function render(p, i, d, { raw = false, base = false, boxes = {} } = {}) {
+const cutoutKeys = new WeakMap();
+function cutoutKeyFor(file, cleanupConfig) {
+  const sig = cleanupSignature(cleanupConfig);
+  if (!sig) return file;
+  let map = cutoutKeys.get(file);
+  if (!map) {
+    map = new Map();
+    cutoutKeys.set(file, map);
+  }
+  if (!map.has(sig)) map.set(sig, {});
+  return map.get(sig);
+}
+async function render(
+  p,
+  i,
+  d,
+  { raw = false, base = false, cleanedOnly = false, boxes = {} } = {},
+) {
   const originalImage = await decodePhoto(p.files[i]);
-  const img =
-    !raw && (base || d.workflow.includes("subject")) && isAI(d)
-      ? await cutout(p.files[i], d.mode === "kit", d.hd, originalImage, d.model)
-      : originalImage;
+  const hasCleanup = !raw && activeCleanup(d.cleanup);
+  const cleanedSource = hasCleanup
+    ? cleanOriginal(originalImage, d.cleanup)
+    : originalImage;
   const s = +d.size;
   const c = document.createElement("canvas");
   c.width = c.height = s;
   const ctx = c.getContext("2d");
-  const factor =
-    (s * (raw ? 1 : d.scale / 100)) / Math.max(img.width, img.height);
-  const w = Math.max(1, Math.round(img.width * factor)),
-    h = Math.max(1, Math.round(img.height * factor));
-  if (raw) {
-    ctx.drawImage(img, (s - w) / 2, (s - h) / 2, w, h);
-    return c;
-  }
-  ctx.fillStyle = d.bg;
-  if (!d.seo.transparent || d.format === "jpeg") ctx.fillRect(0, 0, s, s);
-  function place(layer, x, y, w, h) {
-    const [dx, dy] = d.offset[layer];
-    return (boxes[layer] = [x + dx * s, y + dy * s, w, h]);
-  }
-  const warnings = [];
-  diagnostics.set(c, warnings);
-  function inspectPhoto(subject) {
-    if (!base) warnings.push(...photoWarnings(originalImage, subject));
-  }
-  function prepare(width, height) {
-    const temp = surface(img, width, height, d);
-    const t = temp.getContext("2d");
-    if (d.mask.length) applyMask(t, originalImage, d.mask);
-    inspectPhoto(d.mode === "keep" && !d.mask.length ? undefined : temp);
-    if (activeEnhance(d.enhance)) {
-      const warning = enhance(t, d.enhance, originalImage);
-      if (warning) warnings.push(warning);
+  try {
+    if (cleanedOnly) {
+      const factor = s / Math.max(cleanedSource.width, cleanedSource.height);
+      const cw = Math.max(1, Math.round(cleanedSource.width * factor)),
+        ch = Math.max(1, Math.round(cleanedSource.height * factor));
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, s, s);
+      ctx.drawImage(cleanedSource, (s - cw) / 2, (s - ch) / 2, cw, ch);
+      return c;
     }
-    return temp;
-  }
-  function composite(source, rect, crop = null) {
-    const warning = drawShadow(ctx, source, crop, rect, d.shadow);
-    if (warning) warnings.push(warning);
-    if (crop) ctx.drawImage(source, ...crop, ...rect);
-    else ctx.drawImage(source, ...rect);
-  }
-  function subject() {
-    if (d.trim) {
-      const ratio = Math.min(1, 2000 / Math.max(img.width, img.height));
-      const temp = prepare(
-        Math.max(1, Math.round(img.width * ratio)),
-        Math.max(1, Math.round(img.height * ratio)),
-      );
+    const img =
+      !raw && (base || d.workflow.includes("subject")) && isAI(d)
+        ? await cutout(
+            cutoutKeyFor(p.files[i], d.cleanup),
+            d.mode === "kit",
+            d.hd,
+            cleanedSource,
+            d.model,
+          )
+        : cleanedSource;
+    const factor =
+      (s * (raw ? 1 : d.scale / 100)) / Math.max(img.width, img.height);
+    const w = Math.max(1, Math.round(img.width * factor)),
+      h = Math.max(1, Math.round(img.height * factor));
+    if (raw) {
+      ctx.drawImage(img, (s - w) / 2, (s - h) / 2, w, h);
+      return c;
+    }
+    if (!d.seo.transparent || d.format === "jpeg")
+      drawBackground(ctx, s, d.bg, d.bgStyle);
+    function place(layer, x, y, w, h) {
+      const [dx, dy] = d.offset[layer];
+      return (boxes[layer] = [x + dx * s, y + dy * s, w, h]);
+    }
+    const warnings = [];
+    diagnostics.set(c, warnings);
+    function inspectPhoto(subject) {
+      if (!base) warnings.push(...photoWarnings(originalImage, subject));
+    }
+    function prepare(width, height) {
+      const temp = surface(img, width, height, d);
       const t = temp.getContext("2d");
-      const crop = alphaBounds(
-        t.getImageData(0, 0, temp.width, temp.height).data,
-        temp.width,
-        temp.height,
-      );
-      const zoom = (s * d.scale) / 100 / Math.max(crop[2], crop[3]),
-        width = crop[2] * zoom,
-        height = crop[3] * zoom;
-      composite(
-        temp,
-        place("subject", (s - width) / 2, (s - height) / 2, width, height),
-        crop,
-      );
-      temp.width = 0;
-      return;
-    }
-    const rect = place("subject", (s - w) / 2, (s - h) / 2, w, h);
-    if (d.mask.length || d.mode === "solid" || activeEnhance(d.enhance)) {
-      const temp = prepare(w, h);
-      composite(temp, rect);
-      temp.width = 0;
-    } else {
-      inspectPhoto(isAI(d) ? img : undefined);
-      composite(img, rect);
-    }
-  }
-  if (base) {
-    subject();
-    return c;
-  }
-  const steps = {
-    subject,
-    ocr() {
-      ctx.save();
-      if (drawOCR(ctx, s, d.ocr, (str) => expand(str, p, i)))
-        warnings.push("背景修复已回退到底色覆盖，请检查文字区域");
-      ctx.restore();
-    },
-    text() {
-      drawTitle(ctx, s, d, expand(d.title, p, i), place);
-    },
-    async logo() {
-      if (d.logoData) {
-        const logo = new Image();
-        logo.src = d.logoData;
-        await logo.decode();
-        const k = (s * d.width) / 100 / Math.max(logo.width, logo.height);
-        ctx.drawImage(
-          logo,
-          ...place(
-            "logo",
-            d.corner.includes("左") ? s * 0.04 : s * 0.96 - logo.width * k,
-            d.corner.includes("上") ? s * 0.04 : s * 0.96 - logo.height * k,
-            logo.width * k,
-            logo.height * k,
-          ),
-        );
+      if (hasCleanup && d.mode !== "keep")
+        applyCleanupAlpha(t, width, height, d.cleanup);
+      if (d.mask.length) applyMask(t, cleanedSource, d.mask);
+      inspectPhoto(d.mode === "keep" && !d.mask.length ? undefined : temp);
+      if (activeEnhance(d.enhance)) {
+        const warning = enhance(t, d.enhance, cleanedSource);
+        if (warning) warnings.push(warning);
       }
-    },
-    layers() {
-      return drawLayers(ctx, s, d.layers, (str) => expand(str, p, i), boxes);
-    },
-  };
-  for (const id of d.workflow) {
-    ctx.save();
-    try {
-      await steps[id]();
-    } finally {
-      ctx.restore();
+      return temp;
     }
+    function composite(source, rect, crop = null) {
+      const warning = drawShadow(ctx, source, crop, rect, d.shadow);
+      if (warning) warnings.push(warning);
+      if (crop) ctx.drawImage(source, ...crop, ...rect);
+      else ctx.drawImage(source, ...rect);
+    }
+    function subject() {
+      if (d.trim) {
+        const ratio = Math.min(1, 2000 / Math.max(img.width, img.height));
+        const temp = prepare(
+          Math.max(1, Math.round(img.width * ratio)),
+          Math.max(1, Math.round(img.height * ratio)),
+        );
+        const t = temp.getContext("2d");
+        const crop = alphaBounds(
+          t.getImageData(0, 0, temp.width, temp.height).data,
+          temp.width,
+          temp.height,
+        );
+        const zoom = (s * d.scale) / 100 / Math.max(crop[2], crop[3]),
+          width = crop[2] * zoom,
+          height = crop[3] * zoom;
+        composite(
+          temp,
+          place("subject", (s - width) / 2, (s - height) / 2, width, height),
+          crop,
+        );
+        temp.width = 0;
+        return;
+      }
+      const rect = place("subject", (s - w) / 2, (s - h) / 2, w, h);
+      if (
+        d.mask.length ||
+        d.mode === "solid" ||
+        activeEnhance(d.enhance) ||
+        (hasCleanup && d.mode !== "keep")
+      ) {
+        const temp = prepare(w, h);
+        composite(temp, rect);
+        temp.width = 0;
+      } else {
+        inspectPhoto(isAI(d) ? img : undefined);
+        composite(img, rect);
+      }
+    }
+    if (base) {
+      subject();
+      return c;
+    }
+    const steps = {
+      subject,
+      ocr() {
+        ctx.save();
+        if (drawOCR(ctx, s, d.ocr, (str) => expand(str, p, i)))
+          warnings.push("背景修复已回退到底色覆盖，请检查文字区域");
+        ctx.restore();
+      },
+      text() {
+        drawTitle(ctx, s, d, expand(d.title, p, i), place);
+      },
+      async logo() {
+        if (d.logoData) {
+          const logo = new Image();
+          logo.src = d.logoData;
+          await logo.decode();
+          const k = (s * d.width) / 100 / Math.max(logo.width, logo.height);
+          ctx.drawImage(
+            logo,
+            ...place(
+              "logo",
+              d.corner.includes("左") ? s * 0.04 : s * 0.96 - logo.width * k,
+              d.corner.includes("上") ? s * 0.04 : s * 0.96 - logo.height * k,
+              logo.width * k,
+              logo.height * k,
+            ),
+          );
+        }
+      },
+      layers() {
+        return drawLayers(ctx, s, d.layers, (str) => expand(str, p, i), boxes);
+      },
+    };
+    for (const id of d.workflow) {
+      ctx.save();
+      try {
+        await steps[id]();
+      } finally {
+        ctx.restore();
+      }
+    }
+    return c;
+  } finally {
+    if (cleanedSource !== originalImage) cleanedSource.width = 0;
   }
-  return c;
 }
 const overrides = new Map();
 let draft = null;
@@ -831,19 +908,31 @@ $("paint").onclick = async () => {
     d = capture();
   $("paint").disabled = true;
   try {
-    const img = await decodePhoto(file),
+    const rawImg = await decodePhoto(file),
+      hasCleanup = activeCleanup(d.cleanup),
+      img = hasCleanup ? cleanOriginal(rawImg, d.cleanup) : rawImg,
       result = isAI(d)
-        ? await cutout(file, d.mode === "kit", d.hd, img, d.model)
+        ? await cutout(
+            cutoutKeyFor(file, d.cleanup),
+            d.mode === "kit",
+            d.hd,
+            img,
+            d.model,
+          )
         : img;
     if (draft !== target) return;
     const k = Math.min(1, 2000 / Math.max(img.width, img.height)),
       w = Math.max(1, Math.round(k * img.width)),
       h = Math.max(1, Math.round(k * img.height));
+    const processed = surface(result, w, h, d);
+    if (hasCleanup && d.mode !== "keep")
+      applyCleanupAlpha(processed.getContext("2d"), w, h, d.cleanup);
     const strokes = await editMask(
       surface(img, w, h, { mode: "keep" }),
-      surface(result, w, h, d),
+      processed,
       mask,
     );
+    if (img !== rawImg) img.width = 0;
     if (strokes && target === draft) {
       mask = strokes;
       preview();
@@ -954,6 +1043,13 @@ async function preview() {
 }
 $("edit").onchange = preview;
 $("rules").oninput = (e) => {
+  if (e.target.id === "bgStyle") {
+    if (val("bgStyle") === "radial-light") bg = "#eff1f5";
+    else if (val("bgStyle") === "radial-dark") bg = "#1e2025";
+    colors();
+    preview();
+    return;
+  }
   if (
     keys.includes(e.target.id) ||
     ["cover", "trim", "hd", "net"].includes(e.target.id)

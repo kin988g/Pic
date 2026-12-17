@@ -18,6 +18,8 @@ export function drawTitle(ctx, s, d, text, place) {
 }
 
 const names = { text: "文字", shape: "形状", image: "图片" };
+const aligns = new Set(["left", "center", "right"]);
+const weights = new Set(["400", "600", "700", "900"]);
 const clamp = (n, min = 0, max = 1) => Math.max(min, Math.min(max, n));
 const fraction = (v, f, min, max) =>
   Number.isFinite(v) ? clamp(v, min, max) : f;
@@ -35,7 +37,7 @@ export function normalizeLayers(value) {
       x: fraction(item.x, 0.5),
       y: fraction(item.y, 0.5),
       width: fraction(item.width, item.type === "text" ? 0.9 : 0.3, 0.02),
-      height: fraction(item.height, 0.15, 0.02),
+      height: fraction(item.height, 0.15, 0.001),
       font: fraction(item.font, 0.05, 0.01, 0.25),
       opacity: fraction(item.opacity, 1),
       color:
@@ -45,6 +47,8 @@ export function normalizeLayers(value) {
             ? "#405cf4"
             : "#20283a",
       shape: item.shape === "ellipse" ? "ellipse" : "rect",
+      align: aligns.has(item.align) ? item.align : "center",
+      weight: weights.has(String(item.weight)) ? String(item.weight) : "700",
       text: typeof item.text === "string" ? item.text : "{SKU}",
       src:
         item.type === "image" &&
@@ -69,7 +73,8 @@ export async function drawLayers(ctx, s, layers, expand, boxes = {}) {
     if (!l.visible || !l.opacity) continue;
     const x = l.x * s,
       y = l.y * s;
-    let w = l.width * s,
+    let cx = x,
+      w = l.width * s,
       h = l.height * s;
     ctx.save();
     try {
@@ -84,10 +89,19 @@ export async function drawLayers(ctx, s, layers, expand, boxes = {}) {
       if (l.type === "text") {
         const text = expand(l.text);
         if (!text) continue;
-        const layout = fitText(ctx, text, s * l.font, w, s * 0.5);
-        drawLines(ctx, layout, x, y, w);
-        w = Math.min(w, layout.width);
+        const boxW = w;
+        const layout = fitText(ctx, text, s * l.font, boxW, s * 0.5, l.weight);
+        const anchorX =
+          l.align === "left"
+            ? x - boxW / 2
+            : l.align === "right"
+              ? x + boxW / 2
+              : x;
+        drawLines(ctx, layout, anchorX, y, boxW, l.align);
+        w = Math.min(boxW, layout.width);
         h = layout.height;
+        if (l.align === "left") cx = anchorX + w / 2;
+        else if (l.align === "right") cx = anchorX - w / 2;
       } else if (l.type === "image") {
         const img = await image(l.src);
         h = (w * img.height) / img.width;
@@ -101,7 +115,7 @@ export async function drawLayers(ctx, s, layers, expand, boxes = {}) {
         b = Math.abs(Math.sin(angle));
       const rw = w * a + h * b,
         rh = w * b + h * a;
-      boxes["extra" + i] = [x - rw / 2, y - rh / 2, rw, rh];
+      boxes["extra" + i] = [cx - rw / 2, y - rh / 2, rw, rh];
     } finally {
       ctx.restore();
     }
@@ -163,15 +177,18 @@ export function setupLayers(container, refresh) {
       };
       up.onclick = () => reorder(i + 1);
       down.onclick = () => reorder(i - 1);
-      function field(name, key, type = "range", min = 2, max = 100) {
+      function field(name, key, type = "range", min = 2, max = 100, options) {
         const label = document.createElement("label");
         label.textContent = name;
         const input = document.createElement(
           type === "select" ? "select" : type === "text" ? "textarea" : "input",
         );
         if (type === "select") {
-          input.add(new Option("矩形", "rect"));
-          input.add(new Option("椭圆", "ellipse"));
+          for (const [text, value] of options || [
+            ["矩形", "rect"],
+            ["椭圆", "ellipse"],
+          ])
+            input.add(new Option(text, value));
         } else if (type !== "text") input.type = type;
         input.disabled = l.locked;
         const range = type === "range";
@@ -218,10 +235,21 @@ export function setupLayers(container, refresh) {
           "<small>用 {SKU} 或 {表头名称} 引用 Excel</small>",
         );
         field("字号", "font", "range", 1, 25);
+        field("对齐", "align", "select", 0, 0, [
+          ["左对齐", "left"],
+          ["居中", "center"],
+          ["右对齐", "right"],
+        ]);
+        field("字重", "weight", "select", 0, 0, [
+          ["常规", "400"],
+          ["半粗", "600"],
+          ["加粗", "700"],
+          ["超粗", "900"],
+        ]);
       }
       if (l.type === "shape") {
         field("样式", "shape", "select");
-        field("高度", "height");
+        field("高度", "height", "range", 0.1, 100);
       }
       if (l.type !== "image") field("颜色", "color", "color");
       field(l.type === "text" ? "最大宽度" : "宽度", "width");

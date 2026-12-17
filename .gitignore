@@ -2,3 +2,5 @@ node_modules/
 dist/
 /public/pic-ocr-assets/
 __pycache__/
+.worktrees/
+output/

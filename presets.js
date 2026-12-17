@@ -155,5 +155,18 @@ export function setupPresets(container, capture, apply, onChange, normalize) {
     refresh();
     notify("正在编辑此项目内的预设，可导出供其他项目使用。");
   };
+  read.save = (title, settings) => {
+    const clean = String(title || "").trim();
+    if (!clean || clean.length > maxName) throw Error("预设名称无效");
+    const next = presets.slice();
+    const index = next.findIndex((item) => item.name === clean);
+    if (index >= 0 && !confirm(`覆盖预设「${clean}」？`)) return false;
+    next[index >= 0 ? index : next.length] = {
+      name: clean,
+      settings: normalize(structuredClone(settings)),
+    };
+    persist(next, clean, `已保存「${clean}」`);
+    return true;
+  };
   return read;
 }
