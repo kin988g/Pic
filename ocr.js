@@ -1,4 +1,4 @@
-async function recognize(canvas) {
+async function engine() {
   const { createWorker, PSM } = await import("tesseract.js");
   const path = import.meta.env.BASE_URL + "pic-ocr-assets";
   const worker = await createWorker("eng+chi_sim", 1, {
@@ -8,8 +8,12 @@ async function recognize(canvas) {
     langPath: path,
     cacheMethod: "none",
   });
+  await worker.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT });
+  return worker;
+}
+async function recognize(canvas, shared) {
+  const worker = shared || (await engine());
   try {
-    await worker.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT });
     const { data } = await worker.recognize(canvas, {}, { blocks: true });
     const rows = [];
     for (const block of data.blocks || [])
@@ -32,7 +36,7 @@ async function recognize(canvas) {
         }
     return rows;
   } finally {
-    await worker.terminate();
+    if (!shared) await worker.terminate();
   }
 }
 
@@ -191,4 +195,156 @@ export function normalizeOCR(value) {
           }),
         )
     : [];
+}
+
+// Exact lines only: a substring such as "18" must never erase "1/18".
+export function dictionaryRows(rows, lines) {
+  const substitutions = new Map(
+    lines.map(([key, value]) => [key.trim().toLowerCase(), value]),
+  );
+  return normalizeOCR(rows)
+    .filter((row) => substitutions.has(row.label.trim().toLowerCase()))
+    .map((row) => ({
+      ...row,
+      enabled: true,
+      text: substitutions.get(row.label.trim().toLowerCase()),
+    }));
+}
+
+export function scanBatch(items, base, commit) {
+  const dialog = document.createElement("dialog");
+  dialog.innerHTML = `<h2>逐图识别与替换</h2><p>处理启用原图文字替换的图片，按整行匹配，忽略大小写。每行用 = 分隔，右边留空表示擦除。建议先在同版式图片上试用。</p>
+<textarea rows="5" aria-label="文字词典" placeholder="高品质橡胶=Premium Rubber&#10;MODEL={SKU}"></textarea>
+<label><input type="checkbox" checked>先试当前图片</label>
+<p role="status"></p><div style="max-height:32vh;overflow:auto"></div>
+<footer><button>关闭</button><button>开始识别</button><button class="blue" disabled>应用勾选项</button></footer>`;
+  const [close, run, apply] = dialog.querySelectorAll("button"),
+    list = dialog.querySelector("div"),
+    status = dialog.querySelector("[role=status]"),
+    input = dialog.querySelector("textarea"),
+    single = dialog.querySelector("input");
+  let active = false,
+    stop = false,
+    results = [];
+  function exit() {
+    if (active) {
+      stop = true;
+      close.disabled = true;
+      status.textContent = "当前图片完成后停止…";
+    } else dialog.close();
+  }
+  close.onclick = exit;
+  dialog.oncancel = (e) => {
+    e.preventDefault();
+    exit();
+  };
+  dialog.onclose = () => dialog.remove();
+  run.onclick = async () => {
+    const dict = input.value
+      .split("\n")
+      .filter((x) => x.trim())
+      .map((x) => [
+        x.slice(0, x.indexOf("=")).trim(),
+        x.slice(x.indexOf("=") + 1).trim(),
+      ]);
+    if (
+      !dict.length ||
+      dict.some(
+        ([key, value], i) =>
+          !key ||
+          !input.value
+            .split("\n")
+            .filter((x) => x.trim())
+            [i].includes("=") ||
+          value.length > 1000,
+      )
+    ) {
+      status.textContent = "请按 原文=新文字 填写词典";
+      return;
+    }
+    active = true;
+    stop = false;
+    run.disabled = apply.disabled = input.disabled = single.disabled = true;
+    close.textContent = "停止";
+    results = [];
+    list.replaceChildren();
+    let worker,
+      done = 0,
+      bad = 0;
+    const todo = (single.checked ? items.slice(0, 1) : items).filter(
+      (x) => x.d.workflow.includes("ocr") && x.d.workflow.includes("subject"),
+    );
+    try {
+      status.textContent = "正在加载本地字库…";
+      worker = await engine();
+      for (const item of todo) {
+        if (stop) break;
+        let canvas;
+        try {
+          canvas = await base(item);
+          const rows = dictionaryRows(await recognize(canvas, worker), dict);
+          for (const row of rows) {
+            const check = document.createElement("input"),
+              label = document.createElement("label");
+            check.type = "checkbox";
+            label.style =
+              "white-space:normal;overflow-wrap:anywhere;margin:8px 0";
+            label.append(
+              check,
+              document.createTextNode(
+                item.p.data.SKU +
+                  " / " +
+                  item.p.files[item.i].name +
+                  " · " +
+                  row.label +
+                  " → " +
+                  (row.text || "擦除"),
+              ),
+            );
+            list.append(label);
+            results.push({ item, row, check });
+          }
+        } catch {
+          bad++;
+        } finally {
+          if (canvas) canvas.width = 0;
+        }
+        status.textContent =
+          "已识别 " +
+          ++done +
+          " / " +
+          todo.length +
+          " 张 · 命中 " +
+          results.length +
+          " 行 · 失败 " +
+          bad +
+          " 张";
+      }
+      if (!todo.length) status.textContent = "请在流程中启用主体和原图文字替换";
+    } catch {
+      status.textContent = "无法加载本地识别引擎";
+    } finally {
+      active = false;
+      run.disabled = close.disabled = input.disabled = single.disabled = false;
+      close.textContent = "关闭";
+      apply.disabled = !results.length;
+      if (worker) await worker.terminate();
+    }
+  };
+  apply.onclick = () => {
+    const selected = new Map();
+    for (const { check, item, row } of results)
+      if (check.checked) {
+        if (!selected.has(item)) selected.set(item, []);
+        selected.get(item).push(row);
+      }
+    if (!selected.size) {
+      status.textContent = "请先勾选需要替换的行";
+      return;
+    }
+    for (const [item, rows] of selected) commit(item, rows);
+    dialog.close();
+  };
+  document.body.append(dialog);
+  dialog.showModal();
 }
