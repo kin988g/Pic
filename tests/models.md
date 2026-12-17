@@ -1,0 +1,28 @@
+# U²-Net 同图验证
+
+对照使用 [rembg 的 U²-Net 完整模型](https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net.onnx)，共 175,997,641 字节。已核对 [rembg 指定的 MD5](https://github.com/danielgatis/rembg/blob/b189c4195590cc75fe516c9acf91da0908158c94/rembg/sessions/u2net.py) `60024c5c889badc19c04ad937298a77b`。本次下载的 SHA-256 为 `8d10d2f3bb75ae3b6d527c77944fc5e7dcd94b29809d47a739a7a728a912b491`。
+
+[原项目](https://github.com/xuebinqin/U-2-Net) 代码采用 Apache 2.0。未在上述发布页核实权重和训练数据的独立商用授权。仓库不随附完整权重，商用及再分发前应自行核对授权。
+
+## 复现
+
+准备好本地权重文件和 [实拍测试环境](photos.md)，启动 Vite 开发服务器，测试期间避免修改项目文件。运行以下命令，替换权重路径和 Vite 端口。
+
+```sh
+PIC_URL=http://127.0.0.1:5173 python tests/models.py /path/to/u2net.onnx
+```
+
+脚本验证两份权重的 SHA-256，并通过临时回环服务器向独立 Chromium 页面提供文件，替换测试页面的模型 URL，沿用相同 Worker、320 × 320 输入及预处理。该脚本单独验证权重差异，不覆盖应用的模型选择界面。样本来自 OpenCV 4.12.0，取 [blox.jpg 的六个手工参考多边形](photos.py)，透明度 ≥ 128 算作前景，关闭原图边缘精修。
+
+## 测量结果
+
+Chromium 156.0.8078.79，Linux，单线程 WASM。
+
+| 权重 | 模式 | 交并比 | 前景召回率 |
+|---|---|---:|---:|
+| U²-NetP | 单主体 | 0.7478 | 0.7587 |
+| U²-NetP | 套装 | 0.8523 | 0.8825 |
+| U²-Net | 单主体 | 0.8401 | 0.8611 |
+| U²-Net | 套装 | 0.8767 | 0.9047 |
+
+该图中完整模型的单主体模式提升了交并比和前景召回率。单张低分辨率实拍及近似标注不足以判断新商品的表现。应另行检查反光件、浅色件、透明件和极小配件。
