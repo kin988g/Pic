@@ -1,0 +1,37 @@
+.extra-layers .layer-row {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.extra-layers button {
+  padding: 7px 10px;
+}
+.extra-layers button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.extra-layers details {
+  border: 1px solid var(--line);
+  padding: 10px;
+  border-radius: 9px;
+  margin-bottom: 6px;
+}
+.extra-layers summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.extra-layers details > * + * {
+  margin-top: 10px;
+}
+.extra-layers details small {
+  display: block;
+}
+.extra-layers label {
+  justify-content: space-between;
+}
+.extra-layers [role="alert"] {
+  color: #ae531b;
+}
+.extra-layers .layer-list:empty {
+  display: none;
+}
