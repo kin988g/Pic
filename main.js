@@ -1,5 +1,12 @@
 import { setupShadow, normalizeShadow, drawShadow } from "./shadow";
 import {
+  setupCollage,
+  normalizeCollage,
+  resolveLabels,
+  computeCollageLayout,
+  drawCollageLabels,
+} from "./collage";
+import {
   setupEnhance,
   activeEnhance,
   normalizeEnhance,
@@ -252,6 +259,7 @@ const tone = setupEnhance($("enhance"), preview, () =>
   decodePhoto(current.files[idx]),
 );
 const shadow = setupShadow($("shadow"), preview);
+const collage = setupCollage($("collage"), preview);
 const cleanup = setupCleanup(
   $("cleanup"),
   () => decodePhoto(current.files[idx]),
@@ -327,6 +335,7 @@ function capture() {
     hd: $("hd").checked,
     model: val("net"),
     shadow: shadow.get(),
+    collage: collage.get(),
     enhance: tone.get(),
     cleanup: cleanup.get(),
     logoData,
@@ -378,6 +387,7 @@ function normalize(data) {
     hd: data.hd === true,
     model: normalizeModel(data),
     shadow: normalizeShadow(data.shadow),
+    collage: normalizeCollage(data.collage),
     enhance: normalizeEnhance(data.enhance),
     cleanup: normalizeCleanup(data.cleanup),
     ocr: normalizeOCR(data.ocr),
@@ -426,6 +436,7 @@ function populate(value) {
   tone.set(data.enhance);
   $("net").value = data.model;
   shadow.set(data.shadow);
+  collage.set(data.collage);
   cleanup.set(data.cleanup);
   updateLogo(data.logoData);
   drag.set(data.offset);
@@ -603,7 +614,133 @@ async function render(
       if (crop) ctx.drawImage(source, ...crop, ...rect);
       else ctx.drawImage(source, ...rect);
     }
-    function subject() {
+    async function subject() {
+      if (d.collage?.on && p.files.length > 1) {
+        const files = p.files.slice(0, d.collage.maxItems);
+        const entries = [];
+        const extraCleaned = [];
+        const seenWarnings = new Set();
+        try {
+          for (const file of files) {
+            const isCurrent = file === p.files[i];
+            const srcOrig = isCurrent ? originalImage : await decodePhoto(file);
+            const srcClean = isCurrent
+              ? cleanedSource
+              : hasCleanup
+                ? cleanOriginal(srcOrig, d.cleanup)
+                : srcOrig;
+            if (!isCurrent && srcClean !== srcOrig) extraCleaned.push(srcClean);
+            const srcImg = isCurrent
+              ? img
+              : isAI(d)
+                ? await cutout(
+                    cutoutKeyFor(file, d.cleanup),
+                    d.mode === "kit",
+                    d.hd,
+                    srcClean,
+                    d.model,
+                  )
+                : srcClean;
+            const ratio = Math.min(
+              1,
+              2000 / Math.max(srcImg.width, srcImg.height),
+            );
+            const tw = Math.max(1, Math.round(srcImg.width * ratio));
+            const th = Math.max(1, Math.round(srcImg.height * ratio));
+            const temp = surface(srcImg, tw, th, d);
+            const t = temp.getContext("2d", { willReadFrequently: true });
+            if (hasCleanup && d.mode !== "keep")
+              applyCleanupAlpha(t, tw, th, d.cleanup);
+            if (isCurrent && d.mask.length) applyMask(t, srcClean, d.mask);
+            if (isCurrent)
+              inspectPhoto(
+                d.mode === "keep" && !d.mask.length ? undefined : temp,
+              );
+            if (activeEnhance(d.enhance)) {
+              const warning = enhance(t, d.enhance, srcClean);
+              if (warning && !seenWarnings.has(warning)) {
+                seenWarnings.add(warning);
+                warnings.push(warning);
+              }
+            }
+            let crop;
+            try {
+              crop = alphaBounds(t.getImageData(0, 0, tw, th).data, tw, th);
+            } catch {
+              crop = [0, 0, tw, th];
+            }
+            entries.push({ canvas: temp, crop });
+          }
+
+          const safeW = s * 0.875;
+          const scaleFrac = +d.scale / 100;
+          const hasNote =
+            d.collage.showNote && d.collage.noteText.trim().length > 0;
+          const bottomReserve =
+            (hasNote ? s * 0.085 : s * 0.04) +
+            (d.collage.showLabels ? s * 0.065 : 0);
+          const boxW = Math.min(safeW, s * scaleFrac * 1.1);
+          const maxBoxH = Math.max(s * 0.15, s - bottomReserve - s * 0.0625);
+          const boxH = Math.min(maxBoxH, s * scaleFrac * 0.68);
+          const [dx, dy] = d.offset.subject;
+          const boxX = (s - boxW) / 2 + dx * s;
+          const rawBoxY = (s - boxH) / 2 + dy * s;
+          const boxY = Math.max(
+            s * 0.04,
+            Math.min(s - bottomReserve - boxH, rawBoxY),
+          );
+          const placements = computeCollageLayout(
+            entries.map((e) => ({ width: e.crop[2], height: e.crop[3] })),
+            { x: boxX, y: boxY, width: boxW, height: boxH, canvasSize: s },
+            d.collage.gap,
+          );
+          if (placements.length) {
+            const minX = Math.min(...placements.map((r) => r[0]));
+            const minY = Math.min(...placements.map((r) => r[1]));
+            const maxX = Math.max(...placements.map((r) => r[0] + r[2]));
+            const maxY = Math.max(...placements.map((r) => r[1] + r[3]));
+            boxes.subject = [minX, minY, maxX - minX, maxY - minY];
+          }
+          for (let k = 0; k < entries.length; k++) {
+            const warning = drawShadow(
+              ctx,
+              entries[k].canvas,
+              entries[k].crop,
+              placements[k],
+              d.shadow,
+            );
+            if (warning && !seenWarnings.has(warning)) {
+              seenWarnings.add(warning);
+              warnings.push(warning);
+            }
+          }
+          for (let k = 0; k < entries.length; k++) {
+            ctx.drawImage(
+              entries[k].canvas,
+              ...entries[k].crop,
+              ...placements[k],
+            );
+          }
+          if (!base) {
+            const transparent = d.seo.transparent && d.format !== "jpeg";
+            drawCollageLabels(
+              ctx,
+              s,
+              placements,
+              resolveLabels(files, p.data?.SKU, d.collage.labels),
+              {
+                ...d.collage,
+                bg: transparent ? undefined : d.bg,
+                bgStyle: transparent ? undefined : d.bgStyle,
+              },
+            );
+          }
+        } finally {
+          for (const e of entries) e.canvas.width = 0;
+          for (const el of extraCleaned) el.width = 0;
+        }
+        return;
+      }
       if (d.trim) {
         const ratio = Math.min(1, 2000 / Math.max(img.width, img.height));
         const temp = prepare(
@@ -643,7 +780,7 @@ async function render(
       }
     }
     if (base) {
-      subject();
+      await subject();
       return c;
     }
     const steps = {

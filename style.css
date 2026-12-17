@@ -764,3 +764,40 @@ body:has(#welcome:not([hidden])) header :is(#gallery, #scope, #save) {
   border: 1px solid #cbd5e1;
   background: white;
 }
+#collage .collage-panel {
+  padding: 0;
+  border: none;
+}
+#collage .collage-panel summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+#collage .collage-body,
+#collage .collage-fields {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+}
+#collage .collage-fields {
+  margin-top: 2px;
+}
+#collage .collage-fields output {
+  min-width: 3.2em;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: #57647c;
+}
+#collage .collage-stack {
+  display: grid;
+  gap: 6px;
+  white-space: normal;
+}
+#collage .collage-stack span {
+  font-size: 12px;
+}
+#collage textarea:disabled,
+#collage input:disabled {
+  opacity: 0.55;
+}
