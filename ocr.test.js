@@ -27,3 +27,19 @@ test("OCR regions are opt-in and validated, expand a template at proportional co
     ["T02", 350, 250, 520],
   ]);
 });
+import { dictionaryRows } from "./ocr.js";
+test("词典只匹配整行，保护型号和单位", () => {
+  const rows = ["1/18", "MODEL", "18 mm"].map((label) => ({
+    label,
+    x: 0,
+    y: 0,
+    w: 1,
+    h: 1,
+  }));
+  const result = dictionaryRows(rows, [
+    ["18", ""],
+    ["model", "{SKU}"],
+  ]);
+  assert.equal(result.length, 1);
+  assert.equal(result[0].text, "{SKU}");
+});
