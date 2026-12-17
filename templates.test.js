@@ -6,6 +6,7 @@ import {
   builtinTemplates,
 } from "./templates.js";
 import { normalizeLayers, parseTableRows } from "./layers.js";
+import { normalizeShadow } from "./shadow.js";
 
 test("normalizeBgStyle sanitizes unknown styles to solid", () => {
   assert.equal(normalizeBgStyle(), "solid");
@@ -85,9 +86,27 @@ test("builtin CIKR templates lock 1024 canvas, logo position and valid layers", 
     assert.ok(layers.some((l) => l.type === "text" && l.align === "left" && l.weight === "900"));
     if (tpl.id === "cikr-visual-dark") {
       assert.deepEqual(built.defringe, { strength: 0.45, halo: 0.4 });
+      assert.deepEqual(built.shadow, {
+        enabled: true,
+        mode: "ground",
+        opacity: 52,
+        softness: 55,
+        offset: 10,
+        elevation: 16,
+      });
     } else {
       assert.deepEqual(built.defringe, { strength: 0, halo: 0 });
+      assert.deepEqual(built.shadow, {
+        enabled: true,
+        mode: "ground",
+        opacity: 32,
+        softness: 45,
+        offset: 14,
+        elevation: 18,
+      });
     }
+    assert.equal(built.shadow.mode, "ground");
+    assert.deepEqual(normalizeShadow(built.shadow), built.shadow);
   }
   assert.equal(offsets.size, 1, "all CIKR templates must lock the exact same logo offset");
 
