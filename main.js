@@ -246,6 +246,7 @@ import {
   filterOcrRegions,
   mergeAutoRegions,
 } from "./cleanup";
+import { inpaintRegions, getInpaintModelVersion } from "./inpaint";
 import { setupRules } from "./rules";
 import { setupPresets } from "./presets";
 import {
@@ -556,6 +557,7 @@ const diagnostics = new WeakMap();
 const cutoutKeys = new WeakMap();
 const autoOcrRaw = new WeakMap();
 const autoOcrFiltered = new WeakMap();
+const inpaintCache = new WeakMap();
 
 async function detectAutoTextRegions(file, img, whitelist) {
   const key = parseWhitelist(whitelist).join(",");
@@ -604,8 +606,12 @@ async function resolveCleanup(file, img, cleanupConfig) {
 }
 
 function cutoutKeyFor(file, cleanupConfig) {
-  const sig = cleanupSignature(cleanupConfig);
-  if (!sig) return file;
+  const baseSig = cleanupSignature(cleanupConfig);
+  if (!baseSig) return file;
+  const sig =
+    cleanupConfig?.inpaintMode === "smart"
+      ? `${baseSig}|m:${getInpaintModelVersion()}`
+      : baseSig;
   let map = cutoutKeys.get(file);
   if (!map) {
     map = new Map();
@@ -613,6 +619,49 @@ function cutoutKeyFor(file, cleanupConfig) {
   }
   if (!map.has(sig)) map.set(sig, {});
   return map.get(sig);
+}
+
+async function buildCleanedSource(file, originalImage, effectiveCleanup) {
+  if (!activeCleanup(effectiveCleanup)) {
+    return { canvas: originalImage, cached: false };
+  }
+  const hasEnabledRegions = effectiveCleanup.regions.some((r) => r.enabled);
+  if (effectiveCleanup.inpaintMode === "smart" && hasEnabledRegions) {
+    const key = `${cleanupSignature(effectiveCleanup)}|m:${getInpaintModelVersion()}`;
+    let map = inpaintCache.get(file);
+    if (map?.has(key)) {
+      return { canvas: map.get(key), cached: true };
+    }
+    const base = cleanOriginal(originalImage, effectiveCleanup);
+    let repaired;
+    try {
+      repaired = await inpaintRegions(base, effectiveCleanup.regions, {
+        crop: effectiveCleanup.crop,
+        normalized: true,
+        featherPx: 4,
+      });
+    } finally {
+      if (base !== originalImage && base !== repaired) base.width = 0;
+    }
+    if (!map) {
+      map = new Map();
+      inpaintCache.set(file, map);
+    }
+    map.set(key, repaired);
+    while (map.size > 3) {
+      const oldestKey = map.keys().next().value;
+      const oldestCanvas = map.get(oldestKey);
+      map.delete(oldestKey);
+      if (oldestCanvas && oldestCanvas !== originalImage) {
+        oldestCanvas.width = 0;
+      }
+    }
+    return { canvas: repaired, cached: true };
+  }
+  return {
+    canvas: cleanOriginal(originalImage, effectiveCleanup),
+    cached: false,
+  };
 }
 async function render(
   p,
@@ -626,9 +675,9 @@ async function render(
     ? await resolveCleanup(file, originalImage, d.cleanup)
     : d.cleanup;
   const hasCleanup = !raw && activeCleanup(effectiveCleanup);
-  const cleanedSource = hasCleanup
-    ? cleanOriginal(originalImage, effectiveCleanup)
-    : originalImage;
+  const { canvas: cleanedSource, cached: cleanedCached } = hasCleanup
+    ? await buildCleanedSource(file, originalImage, effectiveCleanup)
+    : { canvas: originalImage, cached: false };
   const s = +d.size;
   const c = document.createElement("canvas");
   c.width = c.height = s;
@@ -766,12 +815,15 @@ async function render(
               ? effectiveCleanup
               : await resolveCleanup(file, srcOrig, d.cleanup);
             const srcHasCleanup = activeCleanup(srcCleanup);
-            const srcClean = isCurrent
-              ? cleanedSource
-              : srcHasCleanup
-                ? cleanOriginal(srcOrig, srcCleanup)
-                : srcOrig;
-            if (!isCurrent && srcClean !== srcOrig) extraCleaned.push(srcClean);
+            let srcClean = srcOrig;
+            if (isCurrent) {
+              srcClean = cleanedSource;
+            } else if (srcHasCleanup) {
+              const built = await buildCleanedSource(file, srcOrig, srcCleanup);
+              srcClean = built.canvas;
+              if (!built.cached && srcClean !== srcOrig)
+                extraCleaned.push(srcClean);
+            }
             const srcImg = isCurrent
               ? img
               : isAI(d)
@@ -1010,7 +1062,8 @@ async function render(
     }
     return c;
   } finally {
-    if (cleanedSource !== originalImage) cleanedSource.width = 0;
+    if (!cleanedCached && cleanedSource !== originalImage)
+      cleanedSource.width = 0;
   }
 }
 const overrides = new Map();
@@ -1288,7 +1341,10 @@ $("paint").onclick = async () => {
     const rawImg = await decodePhoto(file),
       effectiveCleanup = await resolveCleanup(file, rawImg, d.cleanup),
       hasCleanup = activeCleanup(effectiveCleanup),
-      img = hasCleanup ? cleanOriginal(rawImg, effectiveCleanup) : rawImg,
+      built = hasCleanup
+        ? await buildCleanedSource(file, rawImg, effectiveCleanup)
+        : { canvas: rawImg, cached: false },
+      img = built.canvas,
       result = isAI(d)
         ? await cutout(
             cutoutKeyFor(file, effectiveCleanup),
@@ -1310,7 +1366,7 @@ $("paint").onclick = async () => {
       processed,
       mask,
     );
-    if (img !== rawImg) img.width = 0;
+    if (!built.cached && img !== rawImg) img.width = 0;
     if (strokes && target === draft) {
       mask = strokes;
       preview();
@@ -1377,13 +1433,21 @@ async function preview() {
     if (isAI(d) && !modelReady(d.model)) $("models").open = true;
     const aiBusy = isAI(d) && d.workflow.includes("subject");
     const autoTextBusy = !!d.cleanup?.autoText;
+    const smartInpaintBusy =
+      d.cleanup?.inpaintMode === "smart" &&
+      (autoTextBusy || d.cleanup.regions.some((r) => r.enabled));
     $("busy").textContent =
-      aiBusy && autoTextBusy
-        ? "自动去字与抠图中…"
-        : autoTextBusy
-          ? "自动识别去字中…"
-          : "AI 抠图中…";
-    $("busy").hidden = original || (!aiBusy && !autoTextBusy);
+      aiBusy && smartInpaintBusy
+        ? "智能修复与 AI 抠图中…"
+        : aiBusy && autoTextBusy
+          ? "自动去字与抠图中…"
+          : smartInpaintBusy
+            ? "智能修复原图区域中…"
+            : autoTextBusy
+              ? "自动识别去字中…"
+              : "AI 抠图中…";
+    $("busy").hidden =
+      original || (!aiBusy && !autoTextBusy && !smartInpaintBusy);
     const next = previewQueue.then(() => {
       if (v === version)
         return render(current, idx, d, { raw: original, boxes });

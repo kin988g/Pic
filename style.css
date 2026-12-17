@@ -683,6 +683,43 @@ body:has(#welcome:not([hidden])) header :is(#gallery, #scope, #save) {
   font-size: 12px;
   padding: 6px 8px;
 }
+#cleanup .cleanup-inpaint {
+  display: grid;
+  gap: 8px;
+  padding: 8px 10px;
+  background: #f6f8fc;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+#cleanup .cleanup-inpaint > label {
+  font-size: 12px;
+  color: #20283a;
+  gap: 8px;
+}
+#cleanup .cleanup-inpaint select {
+  font-size: 12px;
+  padding: 6px 8px;
+}
+#cleanup .cleanup-inpaint-model {
+  display: grid;
+  gap: 6px;
+}
+#cleanup .cleanup-inpaint-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+#cleanup .cleanup-inpaint-actions button {
+  padding: 5px 9px;
+  font-size: 12px;
+}
+#cleanup .cleanup-inpaint-model small {
+  background: transparent;
+  padding: 0;
+  font-size: 11px;
+  color: #57647c;
+  line-height: 1.45;
+}
 #cleanup .cleanup-crop {
   padding: 8px 0 0;
   border-top: 1px solid var(--line);

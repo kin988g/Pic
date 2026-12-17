@@ -18,6 +18,7 @@ test("normalizeCleanup clamps crops, prevents over-crop, and sanitizes regions",
   assert.equal(cleanupSignature(empty), "");
   assert.equal(empty.autoText, false);
   assert.equal(empty.whitelist, "");
+  assert.equal(empty.inpaintMode, "fast");
   assert.deepEqual(empty, defaultCleanup());
 
   const clamped = normalizeCleanup({
@@ -206,4 +207,41 @@ test("applyCleanupFill and applyCleanupAlpha clear cropped and masked rectangles
   assert.equal(cleared.length, 2);
   assert.deepEqual(cleared[0], [0, 0, 1000, 200]);
   assert.deepEqual(cleared[1], [798, 48, 154, 104]);
+});
+
+test("normalizeCleanup sanitizes inpaintMode, preserves legacy fast default, and smart mode preserves reconstructed regions in applyCleanupAlpha", () => {
+  // Legacy payload without inpaintMode defaults to "fast"
+  const legacy = normalizeCleanup({
+    crop: { top: 0.1, bottom: 0, left: 0, right: 0 },
+    regions: [{ x: 0.2, y: 0.2, w: 0.3, h: 0.1, enabled: true }],
+  });
+  assert.equal(legacy.inpaintMode, "fast");
+
+  // Unknown inpaintMode falls back safely to "fast"
+  assert.equal(normalizeCleanup({ inpaintMode: "turbo" }).inpaintMode, "fast");
+  assert.equal(normalizeCleanup({ inpaintMode: 123 }).inpaintMode, "fast");
+
+  // Valid "smart" mode is preserved and reflected in signature
+  const smart = normalizeCleanup({
+    crop: { top: 0.1, bottom: 0, left: 0, right: 0 },
+    regions: [{ x: 0.2, y: 0.2, w: 0.3, h: 0.1, enabled: true }],
+    inpaintMode: "smart",
+  });
+  assert.equal(smart.inpaintMode, "smart");
+  assert.notEqual(cleanupSignature(smart), cleanupSignature(legacy));
+  assert.equal(cleanupSignature(smart).endsWith("|smart"), true);
+
+  // Only inpaintMode:"smart" without active crops/regions/autoText is still inactive
+  assert.equal(activeCleanup(normalizeCleanup({ inpaintMode: "smart" })), false);
+  assert.equal(cleanupSignature(normalizeCleanup({ inpaintMode: "smart" })), "");
+
+  // In smart mode, applyCleanupAlpha clears cropped margins only (leaving inpainted subject regions intact)
+  const cleared = [];
+  const ctx = {
+    clearRect(...args) {
+      cleared.push(args);
+    },
+  };
+  assert.equal(applyCleanupAlpha(ctx, 1000, 1000, smart), true);
+  assert.deepEqual(cleared, [[0, 0, 1000, 100]]);
 });
