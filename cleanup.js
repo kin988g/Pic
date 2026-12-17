@@ -1,4 +1,9 @@
 import { repairGradient } from "./repair.js";
+import {
+  loadInpaintModel,
+  getInpaintModelInfo,
+  removeInpaintModel,
+} from "./inpaint.js";
 
 const clamp = (n, min = 0, max = 1) => Math.max(min, Math.min(max, n));
 const num = (v, fallback, min, max) =>
@@ -9,6 +14,7 @@ export const defaultCleanup = () => ({
   regions: [],
   autoText: false,
   whitelist: "",
+  inpaintMode: "fast",
 });
 
 export function parseWhitelist(str) {
@@ -104,7 +110,14 @@ export function normalizeCleanup(value) {
     typeof value.whitelist === "string"
       ? value.whitelist.trim().slice(0, 500)
       : "";
-  return { crop: { top, bottom, left, right }, regions, autoText, whitelist };
+  const inpaintMode = value.inpaintMode === "smart" ? "smart" : "fast";
+  return {
+    crop: { top, bottom, left, right },
+    regions,
+    autoText,
+    whitelist,
+    inpaintMode,
+  };
 }
 
 export function mergeAutoRegions(cleanup, autoRegions) {
@@ -152,11 +165,11 @@ export function cleanupSignature(value) {
     .map((v) => Math.round(v * 10000))
     .join(",");
   const auto = c.autoText ? "auto:" + parseWhitelist(c.whitelist).join(",") : "";
-  return auto ? `${crop}|${active}|${auto}` : `${crop}|${active}`;
+  const base = auto ? `${crop}|${active}|${auto}` : `${crop}|${active}`;
+  return c.inpaintMode === "smart" ? `${base}|smart` : base;
 }
 
-function regionRects(cleanup, w, h) {
-  const c = normalizeCleanup(cleanup);
+function cropRects(c, w, h) {
   const rects = [];
   const top = Math.round(c.crop.top * h);
   const bottom = Math.round(c.crop.bottom * h);
@@ -166,6 +179,12 @@ function regionRects(cleanup, w, h) {
   if (bottom > 0) rects.push([0, h - bottom, w, bottom, false]);
   if (left > 0) rects.push([0, 0, left, h, false]);
   if (right > 0) rects.push([w - right, 0, right, h, false]);
+  return rects;
+}
+
+function regionRects(cleanup, w, h) {
+  const c = normalizeCleanup(cleanup);
+  const rects = cropRects(c, w, h);
   for (const r of c.regions) {
     if (!r.enabled) continue;
     const padX = r.source === "ocr" ? Math.max(3, Math.round(r.h * h * 0.14)) : 2;
@@ -252,8 +271,12 @@ export function applyCleanupFill(ctx, w, h, cleanup) {
 
 // Step 1B (Post-cutout / Pre-trim): Force alpha = 0 across all cropped/masked areas
 // so no residual text strokes, table borders, or watermark halos survive into centering/shadow.
+// In "smart" inpaint mode, masked regions have been seamlessly reconstructed in-place
+// (e.g. text over the product body), so only cropped borders are cleared to transparent.
 export function applyCleanupAlpha(ctx, w, h, cleanup) {
-  const rects = regionRects(cleanup, w, h);
+  const c = normalizeCleanup(cleanup);
+  const rects =
+    c.inpaintMode === "smart" ? cropRects(c, w, h) : regionRects(c, w, h);
   if (!rects.length) return false;
   for (const [x, y, rw, rh] of rects) ctx.clearRect(x, y, rw, rh);
   return true;
@@ -408,6 +431,7 @@ export async function openRegionPicker(originalImage, initialRegions) {
 export function setupCleanup(container, getOriginal, scanText, refresh) {
   let state = defaultCleanup();
   let scanning = false;
+  let modelBusy = false;
   container.innerHTML = `
     <strong>① 清理原图多余信息（预处理）</strong>
     <small>先清除原图文字、旧 Logo、表格或杂边，再进入抠图、居中与模板排版。</small>
@@ -418,6 +442,22 @@ export function setupCleanup(container, getOriginal, scanText, refresh) {
     <div class="cleanup-auto">
       <label><input type="checkbox" data-auto-text>批量逐张自动清除原图文字</label>
       <input type="text" data-whitelist placeholder="保留词（逗号分隔），如 CIKR, PA66" aria-label="保留词（逗号分隔）">
+    </div>
+    <div class="cleanup-inpaint">
+      <label>擦除填充模式
+        <select data-inpaint-mode>
+          <option value="fast">快速填补（纯色/梯度）</option>
+          <option value="smart">智能修复（结构扩散 / AI ONNX）</option>
+        </select>
+      </label>
+      <div class="cleanup-inpaint-model" data-inpaint-box hidden>
+        <div class="cleanup-inpaint-actions">
+          <button type="button" data-inpaint-load>载入 AI 修复模型 (.onnx)</button>
+          <button type="button" data-inpaint-remove hidden>移除模型</button>
+          <input type="file" data-inpaint-file accept=".onnx" hidden aria-label="载入本地 AI 修复模型">
+        </div>
+        <small data-inpaint-status>当前：离线结构扩散修复（开箱即用，可载入 LaMa / MI-GAN .onnx）</small>
+      </div>
     </div>
     <div class="cleanup-quick">
       <button type="button" data-corner>+ 清右上角标</button>
@@ -440,6 +480,12 @@ export function setupCleanup(container, getOriginal, scanText, refresh) {
   const pickBtn = container.querySelector("[data-pick]");
   const autoTextInput = container.querySelector("[data-auto-text]");
   const whitelistInput = container.querySelector("[data-whitelist]");
+  const inpaintModeSelect = container.querySelector("[data-inpaint-mode]");
+  const inpaintBox = container.querySelector("[data-inpaint-box]");
+  const inpaintLoadBtn = container.querySelector("[data-inpaint-load]");
+  const inpaintRemoveBtn = container.querySelector("[data-inpaint-remove]");
+  const inpaintFileInput = container.querySelector("[data-inpaint-file]");
+  const inpaintStatus = container.querySelector("[data-inpaint-status]");
   const cornerBtn = container.querySelector("[data-corner]");
   const topBtn = container.querySelector("[data-top]");
   const resetBtn = container.querySelector("[data-reset]");
@@ -447,11 +493,45 @@ export function setupCleanup(container, getOriginal, scanText, refresh) {
   const status = container.querySelector("[role=status]");
   const cropInputs = [...container.querySelectorAll("[data-crop]")];
 
+  function canReset() {
+    return (
+      activeCleanup(state) ||
+      !!state.whitelist.trim() ||
+      state.inpaintMode !== "fast"
+    );
+  }
+
+  async function refreshModelStatus(extraMessage = "") {
+    const info = await getInpaintModelInfo();
+    inpaintRemoveBtn.hidden = !info.ready;
+    if (info.ready) {
+      const sizeMiB = (info.bytes / 1048576).toFixed(1);
+      const dev =
+        info.device === "webgpu"
+          ? "WebGPU"
+          : info.device === "wasm"
+            ? "WASM CPU"
+            : "已就绪";
+      inpaintStatus.textContent = [
+        extraMessage,
+        `AI 模型：${info.name}（${sizeMiB} MiB · ${dev}）`,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+    } else {
+      inpaintStatus.textContent =
+        extraMessage ||
+        "当前：离线结构扩散修复（开箱即用，可载入 LaMa / MI-GAN .onnx）";
+    }
+  }
+
   function renderUI() {
     autoTextInput.checked = state.autoText;
     if (whitelistInput.value !== state.whitelist) {
       whitelistInput.value = state.whitelist;
     }
+    inpaintModeSelect.value = state.inpaintMode;
+    inpaintBox.hidden = state.inpaintMode !== "smart";
     for (const input of cropInputs) {
       const k = input.dataset.crop;
       const pct = Math.round(state.crop[k] * 100);
@@ -470,7 +550,7 @@ export function setupCleanup(container, getOriginal, scanText, refresh) {
       cb.checked = r.enabled;
       cb.onchange = () => {
         r.enabled = cb.checked;
-        resetBtn.disabled = !activeCleanup(state) && !state.whitelist.trim();
+        resetBtn.disabled = !canReset();
         syncStatus();
         refresh();
       };
@@ -482,7 +562,7 @@ export function setupCleanup(container, getOriginal, scanText, refresh) {
       };
       list.append(row);
     });
-    resetBtn.disabled = !activeCleanup(state) && !state.whitelist.trim();
+    resetBtn.disabled = !canReset();
     syncStatus();
   }
 
@@ -503,23 +583,83 @@ export function setupCleanup(container, getOriginal, scanText, refresh) {
       );
     }
     if (cropped) parts.push("已启用裁边");
-    if (enabledCount) parts.push(`已屏蔽 ${enabledCount} 处区域`);
+    if (enabledCount) {
+      parts.push(
+        state.inpaintMode === "smart"
+          ? `已智能修复 ${enabledCount} 处区域`
+          : `已屏蔽 ${enabledCount} 处区域`,
+      );
+    }
     status.textContent = parts.join(" · ") + "（抠图前优先执行）";
   }
 
   autoTextInput.onchange = () => {
     state.autoText = autoTextInput.checked;
-    resetBtn.disabled = !activeCleanup(state) && !state.whitelist.trim();
+    resetBtn.disabled = !canReset();
     syncStatus();
     refresh();
   };
 
   whitelistInput.oninput = () => {
     state.whitelist = whitelistInput.value;
-    resetBtn.disabled = !activeCleanup(state) && !state.whitelist.trim();
+    resetBtn.disabled = !canReset();
     syncStatus();
     refresh();
   };
+
+  inpaintModeSelect.onchange = () => {
+    state.inpaintMode =
+      inpaintModeSelect.value === "smart" ? "smart" : "fast";
+    inpaintBox.hidden = state.inpaintMode !== "smart";
+    resetBtn.disabled = !canReset();
+    syncStatus();
+    if (state.inpaintMode === "smart") refreshModelStatus();
+    refresh();
+  };
+
+  inpaintLoadBtn.onclick = () => {
+    if (modelBusy) return;
+    inpaintFileInput.click();
+  };
+
+  inpaintFileInput.onchange = async () => {
+    const [file] = inpaintFileInput.files;
+    inpaintFileInput.value = "";
+    if (!file || modelBusy) return;
+    modelBusy = true;
+    inpaintLoadBtn.disabled = true;
+    inpaintRemoveBtn.disabled = true;
+    inpaintStatus.textContent = "正在载入并缓存 AI 修复模型…";
+    try {
+      const { warning } = await loadInpaintModel(file);
+      await refreshModelStatus(warning || "已载入并缓存");
+      refresh();
+    } catch (e) {
+      inpaintStatus.textContent = "载入失败：" + (e.message || "请重试");
+    } finally {
+      modelBusy = false;
+      inpaintLoadBtn.disabled = false;
+      inpaintRemoveBtn.disabled = false;
+    }
+  };
+
+  inpaintRemoveBtn.onclick = async () => {
+    if (modelBusy) return;
+    modelBusy = true;
+    inpaintLoadBtn.disabled = true;
+    inpaintRemoveBtn.disabled = true;
+    try {
+      await removeInpaintModel();
+      await refreshModelStatus("已移除模型，回退至离线结构扩散修复");
+      refresh();
+    } finally {
+      modelBusy = false;
+      inpaintLoadBtn.disabled = false;
+      inpaintRemoveBtn.disabled = false;
+    }
+  };
+
+  refreshModelStatus();
 
   for (const input of cropInputs) {
     input.oninput = () => {
