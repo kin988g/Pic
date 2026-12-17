@@ -43,7 +43,13 @@ import {
 import { demo } from "./demo";
 import { importProducts } from "./importer";
 import { setupProjects } from "./projects";
-import { setupSEO, normalizeSEO, encodeOutput } from "./seo";
+import {
+  setupSEO,
+  normalizeSEO,
+  encodeOutput,
+  amazonMainSettings,
+  amazonMainName,
+} from "./seo";
 import { editMask, normalizeMask, applyMask } from "./mask";
 import { scanBatch } from "./ocr";
 import { drawTitle } from "./layers";
@@ -1461,15 +1467,44 @@ $("save").onclick = async () => {
       );
     const { count, cancelled } = await runExport(items, async (item) => {
       const { canvas, warnings } = await processImage(item);
+      let out;
       try {
         const { p, i, d } = item;
-        const out = await encodeOutput(canvas, item, baseName(p, i, d), (str) =>
+        out = await encodeOutput(canvas, item, baseName(p, i, d), (str) =>
           expand(str, p, i),
         );
-        return { ...out, warnings: [...warnings, ...out.warnings] };
       } finally {
         canvas.width = 0;
       }
+      const combinedWarnings = [...warnings, ...out.warnings];
+      const variants = [...(out.variants ?? [])];
+      if (item.d.seo?.amazonMain && item.i === 0) {
+        const { p, i, d } = item;
+        const amazonD = amazonMainSettings(d);
+        const amazonCanvas = await render(p, i, amazonD);
+        try {
+          const amazonDiag = diagnostics.get(amazonCanvas) || [];
+          const amazonOut = await encodeOutput(
+            amazonCanvas,
+            { p, i, d: amazonD },
+            amazonMainName(p.data?.SKU, i),
+            (str) => expand(str, p, i),
+          );
+          if (amazonOut.meta) amazonOut.meta.role = "amazon-main";
+          variants.push({
+            base: amazonOut.base,
+            blob: amazonOut.blob,
+            meta: amazonOut.meta,
+          });
+          combinedWarnings.push(
+            ...amazonDiag.map((w) => "Amazon 主图：" + w),
+            ...amazonOut.warnings.map((w) => "Amazon 主图：" + w),
+          );
+        } finally {
+          amazonCanvas.width = 0;
+        }
+      }
+      return { ...out, variants, warnings: combinedWarnings };
     });
     $("status").textContent = cancelled
       ? "导出已取消"

@@ -1,6 +1,86 @@
 import { repairTexture } from "./texture.js";
 import { repairGradient } from "./repair.js";
 import { recognizeOriented } from "./orientation.js";
+const DEFAULT_IDLE_MS = 45_000;
+
+export function createOcrPool(factory, idleMs = DEFAULT_IDLE_MS) {
+  const timeout =
+    Number.isFinite(idleMs) && idleMs >= 0 ? idleMs : DEFAULT_IDLE_MS;
+  let worker = null;
+  let queue = Promise.resolve();
+  let pending = 0;
+  let idleTimer = null;
+
+  function clearIdleTimer() {
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  }
+
+  async function destroyWorker() {
+    clearIdleTimer();
+    const current = worker;
+    worker = null;
+    if (current) {
+      try {
+        await current.terminate?.();
+      } catch {
+        // Ignore terminate errors on an already broken worker.
+      }
+    }
+  }
+
+  function scheduleIdle() {
+    clearIdleTimer();
+    if (pending > 0 || !worker) return;
+    if (timeout === 0) {
+      void destroyWorker();
+      return;
+    }
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      if (pending === 0) void destroyWorker();
+    }, timeout);
+    idleTimer?.unref?.();
+  }
+
+  function run(task) {
+    pending++;
+    clearIdleTimer();
+    const exec = async () => {
+      try {
+        if (!worker) worker = await factory();
+        return await task(worker);
+      } catch (err) {
+        await destroyWorker();
+        throw err;
+      } finally {
+        pending--;
+        if (pending === 0 && worker) scheduleIdle();
+      }
+    };
+    const result = queue.then(exec, exec);
+    queue = result.then(
+      () => {},
+      () => {},
+    );
+    return result;
+  }
+
+  function release() {
+    clearIdleTimer();
+    const done = queue.then(destroyWorker, destroyWorker);
+    queue = done.then(
+      () => {},
+      () => {},
+    );
+    return done;
+  }
+
+  return { run, release };
+}
+
 async function engine() {
   const { createWorker, PSM } = await import("tesseract.js");
   const path = import.meta.env.BASE_URL + "pic-ocr-assets";
@@ -14,36 +94,43 @@ async function engine() {
   await worker.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT });
   return worker;
 }
+
+const defaultPool = createOcrPool(engine, DEFAULT_IDLE_MS);
+
+export function releaseOcrWorker() {
+  return defaultPool.release();
+}
+
+async function runRecognize(worker, canvas, oriented) {
+  const data = oriented
+    ? await recognizeOriented(worker, canvas)
+    : (await worker.recognize(canvas, {}, { blocks: true })).data;
+  const rows = [];
+  for (const block of data.blocks || [])
+    for (const para of block.paragraphs)
+      for (const line of para.lines) {
+        const { x0, x1, y0, y1 } = line.bbox;
+        if (!line.text.trim() || x1 <= x0 || y1 <= y0) continue;
+        rows.push({
+          label: line.text.trim(),
+          rotation: line.rotation,
+          x: x0 / canvas.width,
+          y: y0 / canvas.height,
+          w: (x1 - x0) / canvas.width,
+          h: (y1 - y0) / canvas.height,
+          enabled: false,
+          text: "",
+          ink: "#20283a",
+          paper: "#ffffff",
+          auto: true,
+        });
+      }
+  return rows;
+}
+
 export async function recognize(canvas, shared, oriented = false) {
-  const worker = shared || (await engine());
-  try {
-    const data = oriented
-      ? await recognizeOriented(worker, canvas)
-      : (await worker.recognize(canvas, {}, { blocks: true })).data;
-    const rows = [];
-    for (const block of data.blocks || [])
-      for (const para of block.paragraphs)
-        for (const line of para.lines) {
-          const { x0, x1, y0, y1 } = line.bbox;
-          if (!line.text.trim() || x1 <= x0 || y1 <= y0) continue;
-          rows.push({
-            label: line.text.trim(),
-            rotation: line.rotation,
-            x: x0 / canvas.width,
-            y: y0 / canvas.height,
-            w: (x1 - x0) / canvas.width,
-            h: (y1 - y0) / canvas.height,
-            enabled: false,
-            text: "",
-            ink: "#20283a",
-            paper: "#ffffff",
-            auto: true,
-          });
-        }
-    return rows;
-  } finally {
-    if (!shared) await worker.terminate();
-  }
+  if (shared) return runRecognize(shared, canvas, oriented);
+  return defaultPool.run((worker) => runRecognize(worker, canvas, oriented));
 }
 
 // Sample the top and bottom margins independently for each product image.

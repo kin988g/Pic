@@ -30,13 +30,17 @@ function cell(value) {
 export function manifestRows(rows) {
   const list = rows.filter((row) => row.meta);
   if (!list.length) return rows;
-  const lines = ["SKU,filename,alt,width,height,bytes"];
-  for (const { name, blob, meta } of list)
-    lines.push(
-      [meta.sku, name, meta.alt, meta.width, meta.height, blob.size]
-        .map(cell)
-        .join(","),
-    );
+  const hasRole = list.some((row) => row.meta.role);
+  const lines = [
+    hasRole
+      ? "SKU,filename,alt,width,height,bytes,role"
+      : "SKU,filename,alt,width,height,bytes",
+  ];
+  for (const { name, blob, meta } of list) {
+    const cols = [meta.sku, name, meta.alt, meta.width, meta.height, blob.size];
+    if (hasRole) cols.push(meta.role ?? "");
+    lines.push(cols.map(cell).join(","));
+  }
   return [
     ...rows,
     {

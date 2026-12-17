@@ -24,7 +24,69 @@ export function normalizeSEO(value) {
     ),
     targetKB: integer(v.targetKB, 0, 0, 50000),
     transparent: v.transparent === true,
+    amazonMain: v.amazonMain === true,
     resume: v.resume === true,
+  };
+}
+
+function cleanName(value, fallback = "pic") {
+  const cleaned = String(value ?? "")
+    .trim()
+    .replace(/[\\/:*?"<>|\x00-\x1f]+/g, "_")
+    .replace(/\.{2,}/g, "_")
+    .replace(/\s+/g, "-")
+    .replace(/_+/g, "_")
+    .slice(0, 80)
+    .replace(/^[_.\-]+|[_.\-]+$/g, "");
+  return cleaned || fallback;
+}
+
+export function amazonMainName(sku, index = 0) {
+  const n = Number.isFinite(Number(index))
+    ? Math.max(0, Math.floor(Number(index)))
+    : 0;
+  const seq = String(n + 1).padStart(2, "0");
+  return `${cleanName(sku)}-${seq}-amazon-main`;
+}
+
+export function amazonMainSettings(baseSettings = {}) {
+  const base = baseSettings ?? {};
+  const baseSeo = normalizeSEO(base.seo);
+  return {
+    ...base,
+    size: "1600",
+    bg: "#ffffff",
+    bgStyle: "solid",
+    scale: "85",
+    trim: true,
+    format: "jpeg",
+    quality: "95",
+    title: "",
+    cover: false,
+    logoData: "",
+    layers: [],
+    ocr: [],
+    workflow: ["subject"],
+    offset: { subject: [0, 0], text: [0, 0], logo: [0, 0] },
+    mask: Array.isArray(base.mask) ? base.mask : [],
+    defringe: {
+      strength: 0,
+      ...(base.defringe ?? {}),
+      halo: 0,
+    },
+    collage: {
+      ...(base.collage ?? {}),
+      on: false,
+    },
+    seo: {
+      ...baseSeo,
+      quality: 95,
+      minQuality: Math.min(95, baseSeo.minQuality),
+      targetKB: 0,
+      transparent: false,
+      amazonMain: false,
+      widths: [],
+    },
   };
 }
 
@@ -42,6 +104,7 @@ export function setupSEO(container, refresh) {
  <label>目标 KB<input data-seo="targetKB" type="number" min="0" max="50000"></label>
  <small>质量适用于 WebP 和 JPEG。目标填 0 关闭，无法达标时保留图片并提醒。</small>
  <label><input data-seo="transparent" type="checkbox">透明画布（PNG / WebP）</label>
+ <label><input data-seo="amazonMain" type="checkbox">同时导出 Amazon 1600px 纯白合规主图（去文字/Logo/表格）</label>
  <label><input data-seo="resume" type="checkbox">在本机缓存导出结果</label>
  <small>刷新后重新导入原素材，使用相同设置导出，可复用已完成项。缓存含成图与商品信息。</small>
  <button type="button">清空导出缓存</button>
