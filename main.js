@@ -7,6 +7,12 @@ import {
   drawCollageLabels,
 } from "./collage";
 import {
+  setupDefringe,
+  normalizeDefringe,
+  applyDefringe,
+  drawBacklight,
+} from "./defringe";
+import {
   setupEnhance,
   activeEnhance,
   normalizeEnhance,
@@ -259,6 +265,7 @@ const tone = setupEnhance($("enhance"), preview, () =>
   decodePhoto(current.files[idx]),
 );
 const shadow = setupShadow($("shadow"), preview);
+const defringe = setupDefringe($("defringe"), preview);
 const collage = setupCollage($("collage"), preview);
 const cleanup = setupCleanup(
   $("cleanup"),
@@ -335,6 +342,7 @@ function capture() {
     hd: $("hd").checked,
     model: val("net"),
     shadow: shadow.get(),
+    defringe: defringe.get(),
     collage: collage.get(),
     enhance: tone.get(),
     cleanup: cleanup.get(),
@@ -387,6 +395,7 @@ function normalize(data) {
     hd: data.hd === true,
     model: normalizeModel(data),
     shadow: normalizeShadow(data.shadow),
+    defringe: normalizeDefringe(data.defringe),
     collage: normalizeCollage(data.collage),
     enhance: normalizeEnhance(data.enhance),
     cleanup: normalizeCleanup(data.cleanup),
@@ -436,6 +445,7 @@ function populate(value) {
   tone.set(data.enhance);
   $("net").value = data.model;
   shadow.set(data.shadow);
+  defringe.set(data.defringe);
   collage.set(data.collage);
   cleanup.set(data.cleanup);
   updateLogo(data.logoData);
@@ -601,6 +611,11 @@ async function render(
       if (hasCleanup && d.mode !== "keep")
         applyCleanupAlpha(t, width, height, effectiveCleanup);
       if (d.mask.length) applyMask(t, cleanedSource, d.mask);
+      if (d.defringe.strength > 0) {
+        const pixels = t.getImageData(0, 0, width, height);
+        applyDefringe(pixels.data, width, height, d.defringe.strength);
+        t.putImageData(pixels, 0, 0);
+      }
       inspectPhoto(d.mode === "keep" && !d.mask.length ? undefined : temp);
       if (activeEnhance(d.enhance)) {
         const warning = enhance(t, d.enhance, cleanedSource);
@@ -609,6 +624,7 @@ async function render(
       return temp;
     }
     function composite(source, rect, crop = null) {
+      drawBacklight(ctx, rect, d.defringe.halo);
       const warning = drawShadow(ctx, source, crop, rect, d.shadow);
       if (warning) warnings.push(warning);
       if (crop) ctx.drawImage(source, ...crop, ...rect);
@@ -624,17 +640,21 @@ async function render(
           for (const file of files) {
             const isCurrent = file === p.files[i];
             const srcOrig = isCurrent ? originalImage : await decodePhoto(file);
+            const srcCleanup = isCurrent
+              ? effectiveCleanup
+              : await resolveCleanup(file, srcOrig, d.cleanup);
+            const srcHasCleanup = activeCleanup(srcCleanup);
             const srcClean = isCurrent
               ? cleanedSource
-              : hasCleanup
-                ? cleanOriginal(srcOrig, d.cleanup)
+              : srcHasCleanup
+                ? cleanOriginal(srcOrig, srcCleanup)
                 : srcOrig;
             if (!isCurrent && srcClean !== srcOrig) extraCleaned.push(srcClean);
             const srcImg = isCurrent
               ? img
               : isAI(d)
                 ? await cutout(
-                    cutoutKeyFor(file, d.cleanup),
+                    cutoutKeyFor(file, srcCleanup),
                     d.mode === "kit",
                     d.hd,
                     srcClean,
@@ -649,9 +669,14 @@ async function render(
             const th = Math.max(1, Math.round(srcImg.height * ratio));
             const temp = surface(srcImg, tw, th, d);
             const t = temp.getContext("2d", { willReadFrequently: true });
-            if (hasCleanup && d.mode !== "keep")
-              applyCleanupAlpha(t, tw, th, d.cleanup);
+            if (srcHasCleanup && d.mode !== "keep")
+              applyCleanupAlpha(t, tw, th, srcCleanup);
             if (isCurrent && d.mask.length) applyMask(t, srcClean, d.mask);
+            if (d.defringe.strength > 0) {
+              const pixels = t.getImageData(0, 0, tw, th);
+              applyDefringe(pixels.data, tw, th, d.defringe.strength);
+              t.putImageData(pixels, 0, 0);
+            }
             if (isCurrent)
               inspectPhoto(
                 d.mode === "keep" && !d.mask.length ? undefined : temp,
@@ -700,6 +725,9 @@ async function render(
             const maxX = Math.max(...placements.map((r) => r[0] + r[2]));
             const maxY = Math.max(...placements.map((r) => r[1] + r[3]));
             boxes.subject = [minX, minY, maxX - minX, maxY - minY];
+          }
+          for (let k = 0; k < entries.length; k++) {
+            drawBacklight(ctx, placements[k], d.defringe.halo);
           }
           for (let k = 0; k < entries.length; k++) {
             const warning = drawShadow(
@@ -769,6 +797,7 @@ async function render(
         d.mask.length ||
         d.mode === "solid" ||
         activeEnhance(d.enhance) ||
+        d.defringe.strength > 0 ||
         (hasCleanup && d.mode !== "keep")
       ) {
         const temp = prepare(w, h);
