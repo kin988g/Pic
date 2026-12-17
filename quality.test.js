@@ -68,3 +68,42 @@ test("识别文字仅对启用且指定替换内容的项进行校验", () => {
     1,
   );
 });
+test("参数表图层检查越界、缺列及空值隐藏状态", () => {
+  const outOfBounds = run(
+    {
+      layers: [
+        {
+          type: "table",
+          rows: "SKU | {SKU}\nColor | {颜色}\nMaterial | {材质}",
+          hideEmpty: true,
+        },
+      ],
+    },
+    { extra0: [10, 80, 95, 30] },
+  );
+  assert.match(outOfBounds.join(), /超出画布，可能被裁切/);
+  assert.match(outOfBounds.join(), /缺少 Excel 字段「材质」/);
+  assert.doesNotMatch(outOfBounds.join(), /字段「颜色」为空/);
+
+  const showEmpty = run({
+    layers: [
+      {
+        type: "table",
+        rows: "SKU | {SKU}\nColor | {颜色}",
+        hideEmpty: false,
+      },
+    ],
+  });
+  assert.match(showEmpty.join(), /字段「颜色」为空/);
+
+  const allHidden = run({
+    layers: [
+      {
+        type: "table",
+        rows: "Color | {颜色}",
+        hideEmpty: true,
+      },
+    ],
+  });
+  assert.match(allHidden.join(), /已全部隐藏/);
+});

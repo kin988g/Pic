@@ -1,4 +1,5 @@
 import { fitText } from "./layout.js";
+import { parseTableRows } from "./layers.js";
 // Inspect the same output geometry and expanded values used by the renderer.
 // Warnings are advisory: clipping, for example, may be an intentional crop.
 export function inspect({ p, d, boxes = {}, canvas, expand }) {
@@ -65,6 +66,36 @@ export function inspect({ p, d, boxes = {}, canvas, expand }) {
           height * 0.5,
           layer.weight,
         );
+      else if (layer.type === "table") {
+        const rawRows =
+          typeof layer.rows === "string"
+            ? layer.rows
+            : Array.isArray(layer.rows)
+              ? layer.rows
+                  .map((r) =>
+                    typeof r === "string"
+                      ? r
+                      : Array.isArray(r)
+                        ? r.join(" | ")
+                        : `${r?.key ?? r?.label ?? ""} | ${r?.value ?? r?.val ?? ""}`,
+                  )
+                  .join("\n")
+              : "";
+        const hideEmpty = layer.hideEmpty !== false;
+        for (const [, key] of rawRows.matchAll(/\{([^{}]+)\}/g)) {
+          if (key === "序号") continue;
+          if (!Object.hasOwn(p.data, key))
+            warnings.add(label + "缺少 Excel 字段「" + key + "」");
+          else if (!hideEmpty && !String(p.data[key] ?? "").trim())
+            warnings.add(label + "字段「" + key + "」为空");
+        }
+        if (
+          hideEmpty &&
+          rawRows.trim() &&
+          !parseTableRows(layer.rows, expand, true).length
+        )
+          warnings.add(label + "所有参数行为空，已全部隐藏");
+      }
     });
   if (enabled("ocr"))
     d.ocr?.forEach((row, index) => {

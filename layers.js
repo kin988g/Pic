@@ -17,13 +17,75 @@ export function drawTitle(ctx, s, d, text, place) {
   drawLines(ctx, layout, left + w / 2, top + h / 2, s * 0.94);
 }
 
-const names = { text: "文字", shape: "形状", image: "图片" };
+const names = { text: "文字", shape: "形状", image: "图片", table: "参数表" };
 const aligns = new Set(["left", "center", "right"]);
 const weights = new Set(["400", "600", "700", "900"]);
 const clamp = (n, min = 0, max = 1) => Math.max(min, Math.min(max, n));
 const fraction = (v, f, min, max) =>
   Number.isFinite(v) ? clamp(v, min, max) : f;
+const hexColor = (value, fallback) =>
+  typeof value === "string" && /^#[a-f\d]{6}$/i.test(value) ? value : fallback;
 const validImage = /^data:image\/(png|jpeg|webp);base64,/i;
+const defaultTableRows = [
+  "SKU | {SKU}",
+  "Material | PA66",
+  "Weight | 45g",
+  "Package | 1 pc",
+].join("\n");
+
+function normalizeTableRows(rows) {
+  if (typeof rows === "string") return rows;
+  if (Array.isArray(rows)) {
+    return rows
+      .map((entry) => {
+        if (typeof entry === "string") return entry;
+        if (Array.isArray(entry)) {
+          const [k = "", v = ""] = entry;
+          return `${String(k ?? "").trim()} | ${String(v ?? "").trim()}`;
+        }
+        if (entry && typeof entry === "object") {
+          const k = entry.key ?? entry.label ?? entry.name ?? entry.k ?? "";
+          const v = entry.value ?? entry.val ?? entry.text ?? entry.v ?? "";
+          return `${String(k ?? "").trim()} | ${String(v ?? "").trim()}`;
+        }
+        return "";
+      })
+      .filter((line) => line.trim())
+      .join("\n");
+  }
+  return defaultTableRows;
+}
+
+export function parseTableRows(rows, expand = (s) => s, hideEmpty = true) {
+  const fn = typeof expand === "function" ? expand : (s) => s;
+  const raw =
+    typeof rows === "string"
+      ? rows
+      : Array.isArray(rows)
+        ? normalizeTableRows(rows)
+        : "";
+  const result = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let sepIndex = trimmed.search(/[|｜]/);
+    if (sepIndex < 0) sepIndex = trimmed.search(/[:：]/);
+    let rawKey, rawVal;
+    if (sepIndex >= 0) {
+      rawKey = trimmed.slice(0, sepIndex).trim();
+      rawVal = trimmed.slice(sepIndex + 1).trim();
+    } else {
+      rawKey = trimmed;
+      rawVal = "";
+    }
+    const key = String(fn(rawKey) ?? "").trim();
+    const value = String(fn(rawVal) ?? "").trim();
+    if (hideEmpty && !value) continue;
+    if (!key && !value) continue;
+    result.push({ key, value });
+  }
+  return result;
+}
 
 export function normalizeLayers(value) {
   if (!Array.isArray(value)) return [];
@@ -36,16 +98,27 @@ export function normalizeLayers(value) {
       rotation: fraction(item.rotation, 0, -180, 180),
       x: fraction(item.x, 0.5),
       y: fraction(item.y, 0.5),
-      width: fraction(item.width, item.type === "text" ? 0.9 : 0.3, 0.02),
+      width: fraction(
+        item.width,
+        item.type === "table" ? 0.875 : item.type === "text" ? 0.9 : 0.3,
+        0.02,
+      ),
       height: fraction(item.height, 0.15, 0.001),
-      font: fraction(item.font, 0.05, 0.01, 0.25),
+      font: fraction(
+        item.font,
+        item.type === "table" ? 0.029 : 0.05,
+        0.01,
+        0.25,
+      ),
       opacity: fraction(item.opacity, 1),
-      color:
-        typeof item.color === "string" && /^#[a-f\d]{6}$/i.test(item.color)
-          ? item.color
-          : item.type === "shape"
-            ? "#405cf4"
+      color: hexColor(
+        item.color,
+        item.type === "shape"
+          ? "#405cf4"
+          : item.type === "table"
+            ? "#1c1f23"
             : "#20283a",
+      ),
       shape: item.shape === "ellipse" ? "ellipse" : "rect",
       align: aligns.has(item.align) ? item.align : "center",
       weight: weights.has(String(item.weight)) ? String(item.weight) : "700",
@@ -56,6 +129,17 @@ export function normalizeLayers(value) {
         validImage.test(item.src)
           ? item.src
           : "",
+      ...(item.type === "table"
+        ? {
+            rows: normalizeTableRows(item.rows),
+            rowHeight: fraction(item.rowHeight, 0.062, 0.03, 0.15),
+            split: fraction(item.split, 0.33, 0.15, 0.6),
+            valueColor: hexColor(item.valueColor, "#30343a"),
+            lineColor: hexColor(item.lineColor, "#bcc2cc"),
+            borderColor: hexColor(item.borderColor, "#666c76"),
+            hideEmpty: item.hideEmpty !== false,
+          }
+        : {}),
     }));
 }
 
@@ -102,6 +186,58 @@ export async function drawLayers(ctx, s, layers, expand, boxes = {}) {
         h = layout.height;
         if (l.align === "left") cx = anchorX + w / 2;
         else if (l.align === "right") cx = anchorX - w / 2;
+      } else if (l.type === "table") {
+        const visibleRows = parseTableRows(l.rows, expand, l.hideEmpty);
+        if (!visibleRows.length) continue;
+        const rowH = l.rowHeight * s;
+        h = visibleRows.length * rowH;
+        const left = x - w / 2;
+        const top = y - h / 2;
+        const borderH = (2 * s) / 1024;
+        const lineH = (1.5 * s) / 1024;
+        const colGap = Math.min(w * 0.03, Math.max(1, s * 0.014));
+        const keyMaxW = Math.max(1, w * l.split - colGap);
+        const valX = left + w * l.split;
+        const valMaxW = Math.max(1, w * (1 - l.split));
+        const fontPx = s * l.font;
+        const textMaxH = rowH * 0.82;
+
+        ctx.fillStyle = l.borderColor;
+        ctx.fillRect(left, top - borderH / 2, w, borderH);
+
+        for (let idx = 0; idx < visibleRows.length; idx++) {
+          const row = visibleRows[idx];
+          const rowCenterY = top + (idx + 0.5) * rowH;
+          const rowBottomY = top + (idx + 1) * rowH;
+          if (row.key) {
+            const keyLayout = fitText(
+              ctx,
+              row.key,
+              fontPx,
+              keyMaxW,
+              textMaxH,
+              "700",
+            );
+            ctx.fillStyle = l.color;
+            drawLines(ctx, keyLayout, left, rowCenterY, keyMaxW, "left");
+          }
+          if (row.value) {
+            const valLayout = fitText(
+              ctx,
+              row.value,
+              fontPx,
+              valMaxW,
+              textMaxH,
+              "600",
+            );
+            ctx.fillStyle = l.valueColor;
+            drawLines(ctx, valLayout, valX, rowCenterY, valMaxW, "left");
+          }
+          const isLast = idx === visibleRows.length - 1;
+          const dividerH = isLast ? borderH : lineH;
+          ctx.fillStyle = isLast ? l.borderColor : l.lineColor;
+          ctx.fillRect(left, rowBottomY - dividerH / 2, w, dividerH);
+        }
       } else if (l.type === "image") {
         const img = await image(l.src);
         h = (w * img.height) / img.width;
@@ -126,12 +262,12 @@ export function setupLayers(container, refresh) {
   let items = [];
   container.classList.add("extra-layers");
   container.innerHTML = `<strong>叠加图层</strong>
- <div class="layer-row"><button type="button">＋文字</button><button type="button">＋图片</button><button type="button">＋形状</button></div>
+ <div class="layer-row"><button type="button">＋文字</button><button type="button">＋图片</button><button type="button">＋形状</button><button type="button">＋参数表</button></div>
  <input hidden type="file" accept="image/png,image/webp,image/jpeg">
  <small>列表顶部在最前。拖动时自动吸附边缘或中心，按住 Alt 可关闭吸附。</small>
  <span role="alert" hidden></span><div class="layer-list"></div>`;
   const list = container.querySelector(".layer-list");
-  const [text, picture, shape] = container.querySelectorAll("button");
+  const [text, picture, shape, table] = container.querySelectorAll("button");
   const file = container.querySelector("input");
   const warning = container.querySelector("span");
   function update(open) {
@@ -218,7 +354,18 @@ export function setupLayers(container, refresh) {
           }
           input.oninput = number.oninput = change;
           number.onchange = () => (number.value = input.value);
+        } else if (type === "checkbox") {
+          input.checked = Boolean(l[key]);
+          input.onchange = (e) => {
+            e.stopPropagation();
+            l[key] = input.checked;
+            refresh();
+          };
         } else {
+          if (type === "text" && key === "rows") {
+            input.rows = 5;
+            input.placeholder = "项目 | 内容";
+          }
           input.value = l[key];
           input.oninput = (e) => {
             e.stopPropagation();
@@ -247,11 +394,27 @@ export function setupLayers(container, refresh) {
           ["超粗", "900"],
         ]);
       }
+      if (l.type === "table") {
+        field("参数行", "rows", "text");
+        card.insertAdjacentHTML(
+          "beforeend",
+          "<small>每行格式：项目 | 内容，支持 {材质}、{重量}、{尺寸}</small>",
+        );
+        field("空值自动隐藏该行", "hideEmpty", "checkbox");
+        field("行高", "rowHeight", "range", 3, 15);
+        field("左列宽比", "split", "range", 15, 60);
+        field("字号", "font", "range", 1, 25);
+        field("主文字色", "color", "color");
+        field("内容色", "valueColor", "color");
+        field("细线色", "lineColor", "color");
+        field("边框色", "borderColor", "color");
+      }
       if (l.type === "shape") {
         field("样式", "shape", "select");
         field("高度", "height", "range", 0.1, 100);
       }
-      if (l.type !== "image") field("颜色", "color", "color");
+      if (l.type !== "image" && l.type !== "table")
+        field("颜色", "color", "color");
       field(l.type === "text" ? "最大宽度" : "宽度", "width");
       field("不透明度", "opacity", "range", 0);
       field("旋转", "rotation", "range", -180, 180);
@@ -270,6 +433,7 @@ export function setupLayers(container, refresh) {
   }
   text.onclick = () => add({ type: "text" });
   shape.onclick = () => add({ type: "shape" });
+  table.onclick = () => add({ type: "table" });
   picture.onclick = () => file.click();
   file.onchange = async () => {
     const target = items;
