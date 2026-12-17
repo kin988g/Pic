@@ -82,16 +82,7 @@ function barLayer({ x, y, width, height, color, locked = false }) {
 
 function buildInfoTableLayers() {
   const left = 64 / 1024;
-  const valLeft = 358 / 1024;
-  const keyW = 280 / 1024;
-  const valW = (960 - 358) / 1024;
-  const rows = [
-    ["Piston Rack", "Iron-based injection molded, Ti-plated"],
-    ["Piston Sleeve", "Toughened PA66"],
-    ["Piston Head", "PA66"],
-    ["O-Ring", "NBR (Nitrile Butadiene Rubber)"],
-  ];
-  const layers = [
+  return [
     barLayer({
       x: ORANGE_BAR_X,
       y: 48.5 / 1024,
@@ -109,50 +100,31 @@ function buildInfoTableLayers() {
       color: "#181a1d",
       weight: "900",
     }),
-    barLayer({
+    {
+      type: "table",
+      visible: true,
+      locked: false,
+      rotation: 0,
       x: 0.5,
-      y: 148 / 1024,
+      y: 276 / 1024,
       width: 0.875,
-      height: 2 / 1024,
-      color: "#666c76",
-      locked: true,
-    }),
+      font: 0.029,
+      rowHeight: 64 / 1024,
+      split: 0.33,
+      opacity: 1,
+      color: "#1c1f23",
+      valueColor: "#30343a",
+      lineColor: "#bcc2cc",
+      borderColor: "#666c76",
+      hideEmpty: true,
+      rows: [
+        "Piston Rack | Iron-based injection molded, Ti-plated",
+        "Piston Sleeve | Toughened PA66",
+        "Piston Head | PA66",
+        "O-Ring | NBR (Nitrile Butadiene Rubber)",
+      ].join("\n"),
+    },
   ];
-  const startY = 148;
-  const rowH = 64;
-  rows.forEach(([k, v], i) => {
-    const centerY = (startY + i * rowH + rowH / 2) / 1024;
-    const lineY = (startY + (i + 1) * rowH) / 1024;
-    layers.push(
-      textLayer({
-        text: k,
-        left,
-        y: centerY,
-        width: keyW,
-        font: 30 / 1024,
-        color: "#1c1f23",
-        weight: "700",
-      }),
-      textLayer({
-        text: v,
-        left: valLeft,
-        y: centerY,
-        width: valW,
-        font: 29 / 1024,
-        color: "#30343a",
-        weight: "600",
-      }),
-      barLayer({
-        x: 0.5,
-        y: lineY,
-        width: 0.875,
-        height: (i === rows.length - 1 ? 2 : 1.5) / 1024,
-        color: i === rows.length - 1 ? "#666c76" : "#bcc2cc",
-        locked: true,
-      }),
-    );
-  });
-  return layers;
 }
 
 export const builtinTemplates = [

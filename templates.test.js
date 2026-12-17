@@ -5,7 +5,7 @@ import {
   drawBackground,
   builtinTemplates,
 } from "./templates.js";
-import { normalizeLayers } from "./layers.js";
+import { normalizeLayers, parseTableRows } from "./layers.js";
 
 test("normalizeBgStyle sanitizes unknown styles to solid", () => {
   assert.equal(normalizeBgStyle(), "solid");
@@ -85,4 +85,26 @@ test("builtin CIKR templates lock 1024 canvas, logo position and valid layers", 
     assert.ok(layers.some((l) => l.type === "text" && l.align === "left" && l.weight === "900"));
   }
   assert.equal(offsets.size, 1, "all CIKR templates must lock the exact same logo offset");
+
+  const infoLight = builtinTemplates
+    .find((t) => t.id === "cikr-info-light")
+    .build(base, fakeLogo);
+  const infoLayers = normalizeLayers(infoLight.layers);
+  assert.equal(infoLayers.length, 3);
+  assert.equal(infoLayers[0].type, "shape");
+  assert.equal(infoLayers[0].color, "#ff7414");
+  assert.equal(infoLayers[1].type, "text");
+  assert.equal(infoLayers[1].text, "Materials");
+  assert.equal(infoLayers[1].align, "left");
+  assert.equal(infoLayers[1].weight, "900");
+  assert.equal(infoLayers[2].type, "table");
+  assert.equal(infoLayers[2].hideEmpty, true);
+  assert.equal(infoLayers[2].width, 0.875);
+  assert.equal(infoLayers[2].split, 0.33);
+  const parsed = parseTableRows(infoLayers[2].rows, (s) => s, true);
+  assert.equal(parsed.length, 4);
+  assert.deepEqual(
+    parsed.map((r) => r.key),
+    ["Piston Rack", "Piston Sleeve", "Piston Head", "O-Ring"],
+  );
 });
