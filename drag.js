@@ -1,3 +1,4 @@
+import { snap } from "./layout.js";
 const layers = ["logo", "text", "subject"];
 
 function normalize(value) {
@@ -25,7 +26,8 @@ export function setupDrag(container, stage, refresh) {
       </select>
       <button type="button">复位</button>
     </label>
-    <small>直接拖动画布中的图层。重叠时可指定图层，复位作用于当前选项。</small>`;
+    <div class="drag-numeric"><label>X <input aria-label="水平偏移" type="number" min="-100" max="100" step="0.1">%</label><label>Y <input aria-label="垂直偏移" type="number" min="-100" max="100" step="0.1">%</label></div>
+ <small>偏移按画布百分比计算，自动模式显示商品偏移。拖动吸附边缘和中心，按住 Alt 可关闭吸附。</small>`;
   const select = container.querySelector("select");
   const reset = container.querySelector("button");
   const guide = document.createElement("div");
@@ -35,6 +37,31 @@ export function setupDrag(container, stage, refresh) {
     gesture;
   const names = { subject: "商品", text: "文字", logo: "Logo" };
 
+  const inputs = container.querySelectorAll("input");
+  function sync() {
+    const active = select.value || "subject";
+    inputs.forEach((input, i) => {
+      if (input !== document.activeElement)
+        input.value = Number((offsets[active][i] * 100).toFixed(1));
+    });
+  }
+  inputs.forEach((input, i) => {
+    input.oninput = () => {
+      if (!Number.isFinite(input.valueAsNumber)) return;
+      offsets[select.value || "subject"][i] = Math.max(
+        -1,
+        Math.min(1, input.valueAsNumber / 100),
+      );
+      refresh();
+    };
+    input.onblur = sync;
+  });
+  select.onchange = () => {
+    const canvas = stage.querySelector("canvas");
+    if (canvas) canvas.dataset.dragLayer = select.value;
+    sync();
+  };
+  sync();
   function clear() {
     guide.remove();
     gesture = undefined;
@@ -42,6 +69,7 @@ export function setupDrag(container, stage, refresh) {
   function set(value) {
     clear();
     offsets = normalize(value);
+    sync();
   }
   function bind(canvas, boxes = {}) {
     clear();
@@ -50,6 +78,8 @@ export function setupDrag(container, stage, refresh) {
       option.disabled = !!option.value && !boxes[option.value];
     }
     if (!boxes[select.value]) select.value = "";
+    canvas.dataset.dragLayer = select.value;
+    sync();
     if (!available.length) return;
     Object.assign(canvas.style, { cursor: "move", touchAction: "none" });
     canvas.onpointerdown = (event) => {
@@ -99,15 +129,25 @@ export function setupDrag(container, stage, refresh) {
         Math.max(handle - size - origin, delta),
       );
     }
-    const dx = clamp(event.clientX - left - g.x, g.l, g.w, width);
-    const dy = clamp(event.clientY - top - g.y, g.t, g.h, height);
+    function aligned(delta, origin, size, viewport) {
+      const center = origin + size / 2;
+      const result = snap(
+        (center + delta) / viewport,
+        size / viewport,
+        viewport,
+        event.altKey,
+      );
+      return clamp(result * viewport - center, origin, size, viewport);
+    }
+    const dx = aligned(event.clientX - left - g.x, g.l, g.w, width);
+    const dy = aligned(event.clientY - top - g.y, g.t, g.h, height);
     g.next = [g.start[0] + dx / width, g.start[1] + dy / height];
     const stageRect = stage.getBoundingClientRect();
     const l = Math.max(0, g.l + dx),
       t = Math.max(0, g.t + dy);
     Object.assign(guide.style, {
-      left: left - stageRect.left + l + "px",
-      top: top - stageRect.top + t + "px",
+      left: left - stageRect.left + stage.scrollLeft + l + "px",
+      top: top - stageRect.top + stage.scrollTop + t + "px",
       width: Math.min(width, g.l + dx + g.w) - l + "px",
       height: Math.min(height, g.t + dy + g.h) - t + "px",
       color: "var(--blue)",
@@ -120,7 +160,12 @@ export function setupDrag(container, stage, refresh) {
   stage.addEventListener("pointerup", (event) => {
     if (event.pointerId !== gesture?.id) return;
     move(event);
-    offsets[gesture.key] = gesture.next;
+    if (
+      event.clientX - gesture.rect.left !== gesture.x ||
+      event.clientY - gesture.rect.top !== gesture.y
+    )
+      offsets[gesture.key] = gesture.next;
+    sync();
     clear();
     refresh();
   });

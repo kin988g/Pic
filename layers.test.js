@@ -43,3 +43,44 @@ test("layer order, field substitution, visibility, hit boxes", async () => {
   assert.deepEqual(boxes.extra2, [40, 47, 20, 6]);
   assert.equal(boxes.extra1, undefined);
 });
+import { drawTitle } from "./layers.js";
+import { snap } from "./layout.js";
+test("wrap fields and center the multiline title with cover", () => {
+  const lines = [];
+  const ctx = {
+    measureText: (t) => ({ width: t.length * 20 }),
+    fillText: (t) => lines.push(t),
+    fillRect() {},
+  };
+  drawTitle(
+    ctx,
+    100,
+    { font: 5, pos: "顶部", cover: true },
+    "AB CD EFGH",
+    (_, ...rect) => rect,
+  );
+  assert.deepEqual(lines, ["AB", "CD", "EFGH"]);
+});
+test("snap near edges, center or bypass", () => {
+  assert.equal(snap(0.505, 0.2, 400, false), 0.5);
+  assert.equal(snap(0.903, 0.2, 400, false), 0.9);
+  assert.equal(snap(0.505, 0.2, 400, true), 0.505);
+});
+test("rotated shape bounding box", async () => {
+  const boxes = {};
+  const ctx = {
+    save() {},
+    restore() {},
+    fillRect() {},
+    translate() {},
+    rotate() {},
+  };
+  await drawLayers(
+    ctx,
+    100,
+    [{ type: "shape", rotation: 90, width: 0.3, height: 0.1 }],
+    (s) => s,
+    boxes,
+  );
+  assert.deepEqual(boxes.extra0.map(Math.round), [45, 35, 10, 30]);
+});

@@ -1,3 +1,22 @@
+import { snap, drawLines, fitText } from "./layout.js";
+
+export function drawTitle(ctx, s, d, text, place) {
+  if (!text && !d.cover) return;
+  const center = ({ 底部: 0.88, 顶部: 0.12, 居中: 0.5 }[d.pos] ?? 0.5) * s;
+  const layout = fitText(ctx, text, (s * d.font) / 100, s * 0.94, s * 0.2);
+  const w = Math.min(s * 0.94, layout.width),
+    h = layout.height;
+  const [left, top] = text
+    ? place("text", (s - w) / 2, center - h / 2, w, h)
+    : [0, center - h / 2 + (d.offset?.text?.[1] || 0) * s];
+  if (d.cover) {
+    ctx.fillStyle = d.bg;
+    ctx.fillRect(0, top - layout.size * 0.2, s, h + layout.size * 0.4);
+  }
+  ctx.fillStyle = d.ink;
+  drawLines(ctx, layout, left + w / 2, top + h / 2, s * 0.94);
+}
+
 const names = { text: "文字", shape: "形状", image: "图片" };
 const clamp = (n, min = 0, max = 1) => Math.max(min, Math.min(max, n));
 const fraction = (v, f, min, max) =>
@@ -11,6 +30,8 @@ export function normalizeLayers(value) {
     .map((item) => ({
       type: item.type,
       visible: item.visible !== false,
+      locked: item.locked === true,
+      rotation: fraction(item.rotation, 0, -180, 180),
       x: fraction(item.x, 0.5),
       y: fraction(item.y, 0.5),
       width: fraction(item.width, item.type === "text" ? 0.9 : 0.3, 0.02),
@@ -52,17 +73,21 @@ export async function drawLayers(ctx, s, layers, expand, boxes = {}) {
       h = l.height * s;
     ctx.save();
     try {
+      const angle = (l.rotation * Math.PI) / 180;
+      if (angle) {
+        ctx.translate(x, y);
+        ctx.rotate(angle);
+        ctx.translate(-x, -y);
+      }
       ctx.globalAlpha = l.opacity;
       ctx.fillStyle = l.color;
       if (l.type === "text") {
         const text = expand(l.text);
         if (!text) continue;
-        ctx.font = "bold " + s * l.font + "px sans-serif";
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.fillText(text, x, y, w);
-        w = Math.min(w, ctx.measureText(text).width);
-        h = s * l.font * 1.2;
+        const layout = fitText(ctx, text, s * l.font, w, s * 0.5);
+        drawLines(ctx, layout, x, y, w);
+        w = Math.min(w, layout.width);
+        h = layout.height;
       } else if (l.type === "image") {
         const img = await image(l.src);
         h = (w * img.height) / img.width;
@@ -72,7 +97,11 @@ export async function drawLayers(ctx, s, layers, expand, boxes = {}) {
         ctx.ellipse(x, y, w / 2, h / 2, 0, 0, Math.PI * 2);
         ctx.fill();
       } else ctx.fillRect(x - w / 2, y - h / 2, w, h);
-      boxes["extra" + i] = [x - w / 2, y - h / 2, w, h];
+      const a = Math.abs(Math.cos(angle)),
+        b = Math.abs(Math.sin(angle));
+      const rw = w * a + h * b,
+        rh = w * b + h * a;
+      boxes["extra" + i] = [x - rw / 2, y - rh / 2, rw, rh];
     } finally {
       ctx.restore();
     }
@@ -85,7 +114,7 @@ export function setupLayers(container, refresh) {
   container.innerHTML = `<strong>叠加图层</strong>
  <div class="layer-row"><button type="button">＋文字</button><button type="button">＋图片</button><button type="button">＋形状</button></div>
  <input hidden type="file" accept="image/png,image/webp,image/jpeg">
- <small>列表顶部在最前。拖动图层可调整位置。</small>
+ <small>列表顶部在最前。拖动时自动吸附边缘或中心，按住 Alt 可关闭吸附。</small>
  <span role="alert" hidden></span><div class="layer-list"></div>`;
   const list = container.querySelector(".layer-list");
   const [text, picture, shape] = container.querySelectorAll("button");
@@ -102,8 +131,21 @@ export function setupLayers(container, refresh) {
  <button type="button">${l.visible ? "隐藏" : "显示"}</button>
  <button type="button" aria-label="上移一层">↑</button>
  <button type="button" aria-label="下移一层">↓</button>
- <button type="button">删除</button></div>`;
-      const [toggle, up, down, del] = card.querySelectorAll("button");
+ <button type="button">删除</button><button type="button">${l.locked ? "解锁" : "锁定"}</button><button type="button">复制</button></div>`;
+      const [toggle, up, down, del, lock, copy] =
+        card.querySelectorAll("button");
+      lock.onclick = () => {
+        l.locked = !l.locked;
+        commit(i);
+      };
+      copy.onclick = () =>
+        add({
+          ...l,
+          locked: false,
+          x: clamp(l.x + 0.03),
+          y: clamp(l.y + 0.03),
+        });
+      del.disabled = l.locked;
       toggle.onclick = () => {
         l.visible = !l.visible;
         commit(i);
@@ -112,8 +154,8 @@ export function setupLayers(container, refresh) {
         items.splice(i, 1);
         commit();
       };
-      up.disabled = i === items.length - 1;
-      down.disabled = i === 0;
+      up.disabled = l.locked || i === items.length - 1;
+      down.disabled = l.locked || i === 0;
       const reorder = (j) => {
         items.splice(i, 1);
         items.splice(j, 0, l);
@@ -125,22 +167,48 @@ export function setupLayers(container, refresh) {
         const label = document.createElement("label");
         label.textContent = name;
         const input = document.createElement(
-          type === "select" ? "select" : "input",
+          type === "select" ? "select" : type === "text" ? "textarea" : "input",
         );
         if (type === "select") {
           input.add(new Option("矩形", "rect"));
           input.add(new Option("椭圆", "ellipse"));
-        } else input.type = type;
+        } else if (type !== "text") input.type = type;
+        input.disabled = l.locked;
         const range = type === "range";
         input.min = min;
         input.max = max;
-        input.value = range ? Math.round(l[key] * 100) : l[key];
-        input.oninput = (e) => {
-          e.stopPropagation();
-          l[key] = range ? Number(input.value) / 100 : input.value;
-          refresh();
-        };
         label.append(input);
+        if (range) {
+          const scale = key === "rotation" ? 1 : 100;
+          const number = document.createElement("input");
+          number.type = "number";
+          number.disabled = l.locked;
+          number.min = min;
+          number.max = max;
+          number.step = input.step = "0.1";
+          const unit = key === "rotation" ? "°" : "%";
+          number.setAttribute("aria-label", name + unit);
+          number.value = input.value = Number((l[key] * scale).toFixed(1));
+          label.append(number, unit);
+          function change(e) {
+            e.stopPropagation();
+            if (!Number.isFinite(this.valueAsNumber)) return;
+            const value = clamp(this.valueAsNumber, min, max);
+            if (this === number) input.value = value;
+            else number.value = value;
+            l[key] = value / scale;
+            refresh();
+          }
+          input.oninput = number.oninput = change;
+          number.onchange = () => (number.value = input.value);
+        } else {
+          input.value = l[key];
+          input.oninput = (e) => {
+            e.stopPropagation();
+            l[key] = input.value;
+            refresh();
+          };
+        }
         card.append(label);
       }
       if (l.type === "text") {
@@ -158,6 +226,7 @@ export function setupLayers(container, refresh) {
       if (l.type !== "image") field("颜色", "color", "color");
       field(l.type === "text" ? "最大宽度" : "宽度", "width");
       field("不透明度", "opacity", "range", 0);
+      field("旋转", "rotation", "range", -180, 180);
       field("水平", "x", "range", 0);
       field("垂直", "y", "range", 0);
       list.append(card);
@@ -199,13 +268,13 @@ export function setupLayers(container, refresh) {
     canvas.addEventListener(
       "pointerdown",
       (e) => {
-        if (!e.isPrimary || e.button !== 0) return;
+        if (!e.isPrimary || e.button !== 0 || canvas.dataset.dragLayer) return;
         const rect = canvas.getBoundingClientRect();
         const x = ((e.clientX - rect.left) / rect.width) * canvas.width,
           y = ((e.clientY - rect.top) / rect.height) * canvas.height;
         for (let i = items.length - 1; i >= 0; i--) {
           const box = boxes["extra" + i];
-          if (!box) continue;
+          if (!box || items[i].locked) continue;
           const [left, top, w, h] = box;
           if (x < left || x > left + w || y < top || y > top + h) continue;
           e.stopImmediatePropagation();
@@ -216,8 +285,22 @@ export function setupLayers(container, refresh) {
           guide.style.cssText = `position:fixed;pointer-events:none;outline:2px dashed #405cf4;background:#405cf415;left:${rect.left + (left * rect.width) / canvas.width}px;top:${rect.top + (top * rect.height) / canvas.height}px;width:${(w * rect.width) / canvas.width}px;height:${(h * rect.height) / canvas.height}px`;
           canvas.parentElement.append(guide);
           function move(ev) {
-            const nx = clamp(l.x + (ev.clientX - e.clientX) / rect.width);
-            const ny = clamp(l.y + (ev.clientY - e.clientY) / rect.height);
+            const nx = clamp(
+              snap(
+                l.x + (ev.clientX - e.clientX) / rect.width,
+                w / canvas.width,
+                rect.width,
+                ev.altKey,
+              ),
+            );
+            const ny = clamp(
+              snap(
+                l.y + (ev.clientY - e.clientY) / rect.height,
+                h / canvas.height,
+                rect.height,
+                ev.altKey,
+              ),
+            );
             guide.style.transform =
               "translate(" +
               (nx - l.x) * rect.width +
@@ -232,7 +315,8 @@ export function setupLayers(container, refresh) {
             events.abort();
             guide.remove();
             if (ev.type === "pointerup" && l === items[i]) {
-              Object.assign(l, move(ev));
+              if (ev.clientX !== e.clientX || ev.clientY !== e.clientY)
+                Object.assign(l, move(ev));
               commit(i);
             }
           }
