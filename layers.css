@@ -10,7 +10,7 @@
   opacity: 0.4;
   cursor: default;
 }
-.extra-layers details {
+#rules .extra-layers details {
   border: 1px solid var(--line);
   padding: 10px;
   border-radius: 9px;
@@ -34,4 +34,37 @@
 }
 .extra-layers .layer-list:empty {
   display: none;
+}
+.extra-layers label {
+  gap: 4px;
+}
+.extra-layers input[type="range"] {
+  flex: 1;
+  padding: 0;
+}
+#rules .extra-layers label input[type="number"],
+#rules .drag-numeric input[type="number"] {
+  max-width: 60px;
+  padding: 5px;
+  font-variant-numeric: tabular-nums;
+}
+.extra-layers textarea,
+textarea#title {
+  font: inherit;
+  line-height: 1.5;
+  min-width: 0;
+  flex: 1;
+  resize: vertical;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  color: inherit;
+}
+.drag-numeric {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.drag-numeric label {
+  gap: 4px;
 }

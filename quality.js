@@ -1,3 +1,4 @@
+import { fitText } from "./layout.js";
 // Inspect the same output geometry and expanded values used by the renderer.
 // Warnings are advisory: clipping, for example, may be an intentional crop.
 export function inspect({ p, d, boxes = {}, canvas, expand }) {
@@ -11,7 +12,7 @@ export function inspect({ p, d, boxes = {}, canvas, expand }) {
     if (x < -0.5 || y < -0.5 || x + w > width + 0.5 || y + h > height + 0.5)
       warnings.add(label + "超出画布，可能被裁切");
   }
-  function text(label, template, font, limit) {
+  function text(label, template, font, limit, maxHeight) {
     if (!template) return;
     for (const [, key] of template.matchAll(/\{([^{}]+)\}/g)) {
       if (key === "序号") continue;
@@ -24,6 +25,14 @@ export function inspect({ p, d, boxes = {}, canvas, expand }) {
     if (!ctx || !font || !limit || !value) return;
     ctx.save();
     try {
+      if (maxHeight) {
+        const fitted = fitText(ctx, value, font, limit, maxHeight);
+        if (fitted.size < font * 0.95)
+          warnings.add(label + "较长，字号已自动缩小");
+        if (fitted.height > maxHeight + 0.5 || fitted.width > limit + 0.5)
+          warnings.add(label + "超出排版范围，请缩短文案");
+        return;
+      }
       ctx.font = font;
       if (ctx.measureText(value).width > limit + 0.5)
         warnings.add(label + "过长，文字将被横向压缩");
@@ -38,12 +47,7 @@ export function inspect({ p, d, boxes = {}, canvas, expand }) {
   if (enabled("logo")) bounds("Logo", boxes.logo);
   if (enabled("text")) {
     bounds("主文字", boxes.text);
-    text(
-      "主文字",
-      d.title,
-      "bold " + (width * d.font) / 100 + "px sans-serif",
-      width * 0.94,
-    );
+    text("主文字", d.title, (width * d.font) / 100, width * 0.94, height * 0.2);
   }
   if (enabled("layers"))
     d.layers?.forEach((layer, index) => {
@@ -55,8 +59,9 @@ export function inspect({ p, d, boxes = {}, canvas, expand }) {
         text(
           label,
           layer.text,
-          "bold " + width * layer.font + "px sans-serif",
-          box?.[2] ?? width * layer.width,
+          width * layer.font,
+          width * (layer.width ?? 0.9),
+          height * 0.5,
         );
     });
   if (enabled("ocr"))

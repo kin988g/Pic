@@ -36,7 +36,7 @@ test("检查字段时保留零值和内部序号，去重且区分缺列与空�
   assert.match(warnings.join(), /字段「颜色」为空/);
   assert.match(warnings.join(), /缺少 Excel 字段「中文」/);
 });
-test("主图与图层裁切、压缩检查忽略已关闭的操作和隐藏图层", () => {
+test("主图与图层裁切、换行检查忽略已关闭的操作和隐藏图层", () => {
   const settings = {
     title: "长文字测试标题",
     layers: [
@@ -50,8 +50,9 @@ test("主图与图层裁切、压缩检查忽略已关闭的操作和隐藏图�
     extra1: [80, 0, 30, 10],
   };
   const warnings = run(settings, boxes);
-  assert.equal(warnings.length, 4);
-  assert.equal(warnings.filter((w) => w.includes("压缩")).length, 2);
+  assert.equal(warnings.length, 2);
+  assert.ok(warnings.every((w) => w.includes("裁切")));
+  assert.match(run({ title: "换行".repeat(10) }).join(), /自动缩小/);
   assert.deepEqual(run({ ...settings, workflow: ["subject"] }, boxes), []);
 });
 test("识别文字仅对启用且指定替换内容的项进行校验", () => {
