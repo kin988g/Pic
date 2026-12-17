@@ -25,6 +25,13 @@ import {
   normalizeEnhance,
   enhance,
 } from "./enhance";
+import {
+  setupUpscale,
+  normalizeUpscale,
+  shouldUpscale,
+  upscaleSource,
+  upscaleSignature,
+} from "./upscale";
 import { photoWarnings } from "./photo-check";
 import { decodePhoto } from "./decode.js";
 import { showSteps } from "./steps.js";
@@ -284,6 +291,7 @@ const seo = setupSEO($("seo"), preview);
 const tone = setupEnhance($("enhance"), preview, () =>
   decodePhoto(current.files[idx]),
 );
+const upscale = setupUpscale($("upscale"), preview);
 const shadow = setupShadow($("shadow"), preview);
 const defringe = setupDefringe($("defringe"), preview);
 const deskew = setupDeskew($("deskew"), preview);
@@ -409,6 +417,7 @@ function capture() {
     deskew: deskew.get(),
     collage: collage.get(),
     enhance: tone.get(),
+    upscale: upscale.get(),
     cleanup: cleanup.get(),
     logoData,
     offset: drag.get(),
@@ -464,6 +473,7 @@ function normalize(data) {
     deskew: normalizeDeskew(data.deskew),
     collage: normalizeCollage(data.collage),
     enhance: normalizeEnhance(data.enhance),
+    upscale: normalizeUpscale(data.upscale),
     cleanup: normalizeCleanup(data.cleanup),
     ocr: normalizeOCR(data.ocr),
     workflow: normalizeWorkflow(data.workflow),
@@ -510,6 +520,7 @@ function populate(value) {
   $("autoFit").checked = data.autoFit;
   $("hd").checked = data.hd;
   tone.set(data.enhance);
+  upscale.set(data.upscale);
   $("net").value = data.model;
   shadow.set(data.shadow);
   defringe.set(data.defringe);
@@ -543,8 +554,17 @@ const getPresets = setupPresets(
   },
   normalize,
 );
-setupTemplates($("templates"), capture, apply, (name, settings) =>
-  getPresets.save(name, settings),
+setupTemplates(
+  $("templates"),
+  capture,
+  (settings) => {
+    const safe =
+      isAI(settings) && !modelReady(settings.model)
+        ? { ...settings, model: "lite" }
+        : settings;
+    apply(safe);
+  },
+  (name, settings) => getPresets.save(name, settings),
 );
 routes = setupRules($("routes"), getPresets, () => {
   invalidateRoutes();
@@ -605,13 +625,14 @@ async function resolveCleanup(file, img, cleanupConfig) {
   return mergeAutoRegions(cfg, detected);
 }
 
-function cutoutKeyFor(file, cleanupConfig) {
+function cutoutKeyFor(file, cleanupConfig, extraSig = "") {
   const baseSig = cleanupSignature(cleanupConfig);
-  if (!baseSig) return file;
-  const sig =
-    cleanupConfig?.inpaintMode === "smart"
+  const inpaintSig =
+    baseSig && cleanupConfig?.inpaintMode === "smart"
       ? `${baseSig}|m:${getInpaintModelVersion()}`
       : baseSig;
+  const sig = extraSig ? `${inpaintSig}|up:${extraSig}` : inpaintSig;
+  if (!sig) return file;
   let map = cutoutKeys.get(file);
   if (!map) {
     map = new Map();
@@ -632,7 +653,10 @@ async function buildCleanedSource(file, originalImage, effectiveCleanup) {
     if (map?.has(key)) {
       return { canvas: map.get(key), cached: true };
     }
-    const base = cleanOriginal(originalImage, effectiveCleanup);
+    const base = cleanOriginal(originalImage, {
+      ...effectiveCleanup,
+      regions: [],
+    });
     let repaired;
     try {
       repaired = await inpaintRegions(base, effectiveCleanup.regions, {
@@ -679,6 +703,7 @@ async function render(
     ? await buildCleanedSource(file, originalImage, effectiveCleanup)
     : { canvas: originalImage, cached: false };
   const s = +d.size;
+  const effectiveUpscale = normalizeUpscale(d.upscale);
   const c = document.createElement("canvas");
   c.width = c.height = s;
   const ctx = c.getContext("2d");
@@ -692,16 +717,29 @@ async function render(
       ctx.drawImage(cleanedSource, (s - cw) / 2, (s - ch) / 2, cw, ch);
       return c;
     }
+    const cleanW = cleanedSource.naturalWidth || cleanedSource.width;
+    const cleanH = cleanedSource.naturalHeight || cleanedSource.height;
+    const doUpscale =
+      !raw && shouldUpscale(cleanW, cleanH, s, effectiveUpscale.mode);
+    const workingSource = doUpscale
+      ? await upscaleSource(
+          cleanedSource,
+          s,
+          effectiveUpscale,
+          cutoutKeyFor(file, effectiveCleanup),
+        )
+      : cleanedSource;
+    const upscaleSig = doUpscale ? upscaleSignature(effectiveUpscale, s) : "";
     const img =
       !raw && (base || d.workflow.includes("subject")) && isAI(d)
         ? await cutout(
-            cutoutKeyFor(file, effectiveCleanup),
+            cutoutKeyFor(file, effectiveCleanup, upscaleSig),
             d.mode === "kit",
             d.hd,
-            cleanedSource,
+            workingSource,
             d.model,
           )
-        : cleanedSource;
+        : workingSource;
     const factor =
       (s * (raw ? 1 : d.scale / 100)) / Math.max(img.width, img.height);
     const w = Math.max(1, Math.round(img.width * factor)),
@@ -781,7 +819,7 @@ async function render(
       const t = temp.getContext("2d", { willReadFrequently: true });
       if (hasCleanup && d.mode !== "keep")
         applyCleanupAlpha(t, width, height, effectiveCleanup);
-      if (d.mask.length) applyMask(t, cleanedSource, d.mask);
+      if (d.mask.length) applyMask(t, workingSource, d.mask);
       if (d.defringe.strength > 0) {
         const pixels = t.getImageData(0, 0, width, height);
         applyDefringe(pixels.data, width, height, d.defringe.strength);
@@ -789,7 +827,7 @@ async function render(
       }
       inspectPhoto(d.mode === "keep" && !d.mask.length ? undefined : temp);
       if (activeEnhance(d.enhance)) {
-        const warning = enhance(t, d.enhance, cleanedSource);
+        const warning = enhance(t, d.enhance, workingSource);
         if (warning) warnings.push(warning);
       }
       return temp;
@@ -824,17 +862,35 @@ async function render(
               if (!built.cached && srcClean !== srcOrig)
                 extraCleaned.push(srcClean);
             }
+            const srcCleanW = srcClean.naturalWidth || srcClean.width;
+            const srcCleanH = srcClean.naturalHeight || srcClean.height;
+            const srcDoUpscale =
+              !isCurrent &&
+              shouldUpscale(srcCleanW, srcCleanH, s, effectiveUpscale.mode);
+            const srcWork = isCurrent
+              ? workingSource
+              : srcDoUpscale
+                ? await upscaleSource(
+                    srcClean,
+                    s,
+                    effectiveUpscale,
+                    cutoutKeyFor(file, srcCleanup),
+                  )
+                : srcClean;
+            const srcUpSig = srcDoUpscale
+              ? upscaleSignature(effectiveUpscale, s)
+              : "";
             const srcImg = isCurrent
               ? img
               : isAI(d)
                 ? await cutout(
-                    cutoutKeyFor(file, srcCleanup),
+                    cutoutKeyFor(file, srcCleanup, srcUpSig),
                     d.mode === "kit",
                     d.hd,
-                    srcClean,
+                    srcWork,
                     d.model,
                   )
-                : srcClean;
+                : srcWork;
             const ratio = Math.min(
               1,
               2000 / Math.max(srcImg.width, srcImg.height),
@@ -845,7 +901,7 @@ async function render(
             let t = temp.getContext("2d", { willReadFrequently: true });
             if (srcHasCleanup && d.mode !== "keep")
               applyCleanupAlpha(t, tw, th, srcCleanup);
-            if (isCurrent && d.mask.length) applyMask(t, srcClean, d.mask);
+            if (isCurrent && d.mask.length) applyMask(t, srcWork, d.mask);
             if (d.defringe.strength > 0) {
               const pixels = t.getImageData(0, 0, tw, th);
               applyDefringe(pixels.data, tw, th, d.defringe.strength);
@@ -856,7 +912,7 @@ async function render(
                 d.mode === "keep" && !d.mask.length ? undefined : temp,
               );
             if (activeEnhance(d.enhance)) {
-              const warning = enhance(t, d.enhance, srcClean);
+              const warning = enhance(t, d.enhance, srcWork);
               if (warning && !seenWarnings.has(warning)) {
                 seenWarnings.add(warning);
                 warnings.push(warning);
@@ -1344,17 +1400,41 @@ $("paint").onclick = async () => {
       built = hasCleanup
         ? await buildCleanedSource(file, rawImg, effectiveCleanup)
         : { canvas: rawImg, cached: false },
-      img = built.canvas,
+      cleanedImg = built.canvas,
+      effectiveUpscale = normalizeUpscale(d.upscale),
+      cleanW = cleanedImg.naturalWidth || cleanedImg.width,
+      cleanH = cleanedImg.naturalHeight || cleanedImg.height,
+      paintSize = +d.size,
+      paintUpscale = shouldUpscale(
+        cleanW,
+        cleanH,
+        paintSize,
+        effectiveUpscale.mode,
+      ),
+      img = paintUpscale
+        ? await upscaleSource(
+            cleanedImg,
+            paintSize,
+            effectiveUpscale,
+            cutoutKeyFor(file, effectiveCleanup),
+          )
+        : cleanedImg,
+      paintUpSig = paintUpscale
+        ? upscaleSignature(effectiveUpscale, paintSize)
+        : "",
       result = isAI(d)
         ? await cutout(
-            cutoutKeyFor(file, effectiveCleanup),
+            cutoutKeyFor(file, effectiveCleanup, paintUpSig),
             d.mode === "kit",
             d.hd,
             img,
             d.model,
           )
         : img;
-    if (draft !== target) return;
+    if (draft !== target) {
+      if (!built.cached && cleanedImg !== rawImg) cleanedImg.width = 0;
+      return;
+    }
     const k = Math.min(1, 2000 / Math.max(img.width, img.height)),
       w = Math.max(1, Math.round(k * img.width)),
       h = Math.max(1, Math.round(k * img.height));
@@ -1366,7 +1446,7 @@ $("paint").onclick = async () => {
       processed,
       mask,
     );
-    if (!built.cached && img !== rawImg) img.width = 0;
+    if (!built.cached && cleanedImg !== rawImg) cleanedImg.width = 0;
     if (strokes && target === draft) {
       mask = strokes;
       preview();
@@ -1436,18 +1516,20 @@ async function preview() {
     const smartInpaintBusy =
       d.cleanup?.inpaintMode === "smart" &&
       (autoTextBusy || d.cleanup.regions.some((r) => r.enabled));
-    $("busy").textContent =
-      aiBusy && smartInpaintBusy
-        ? "智能修复与 AI 抠图中…"
-        : aiBusy && autoTextBusy
-          ? "自动去字与抠图中…"
-          : smartInpaintBusy
-            ? "智能修复原图区域中…"
-            : autoTextBusy
-              ? "自动识别去字中…"
-              : "AI 抠图中…";
-    $("busy").hidden =
-      original || (!aiBusy && !autoTextBusy && !smartInpaintBusy);
+    const upscaleBusy = d.upscale?.mode && d.upscale.mode !== "off";
+    const busyLabels = [
+      smartInpaintBusy
+        ? "智能修复"
+        : autoTextBusy
+          ? "自动去字"
+          : null,
+      upscaleBusy && "2× 超分",
+      aiBusy && "AI 抠图",
+    ].filter(Boolean);
+    $("busy").textContent = busyLabels.length
+      ? busyLabels.join("、") + "中…"
+      : "AI 抠图中…";
+    $("busy").hidden = original || !busyLabels.length;
     const next = previewQueue.then(() => {
       if (v === version)
         return render(current, idx, d, { raw: original, boxes });

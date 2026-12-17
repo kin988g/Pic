@@ -709,6 +709,44 @@ body:has(#welcome:not([hidden])) header :is(#gallery, #scope, #save) {
   flex-wrap: wrap;
   gap: 6px;
 }
+#upscale .upscale-panel {
+  padding: 0;
+  border: none;
+}
+#upscale .upscale-panel summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+#upscale .upscale-body,
+#upscale .upscale-fields,
+#upscale .upscale-model {
+  display: grid;
+  gap: 10px;
+}
+#upscale .upscale-body {
+  margin-top: 10px;
+}
+#upscale .upscale-fields output {
+  min-width: 3.2em;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: #57647c;
+}
+#upscale .upscale-model {
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+#upscale .upscale-model-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+#upscale .upscale-model-actions button {
+  padding: 6px 9px;
+  font-size: 12px;
+}
 #cleanup .cleanup-inpaint-actions button {
   padding: 5px 9px;
   font-size: 12px;
