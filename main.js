@@ -6,6 +6,7 @@ import {
   enhance,
 } from "./enhance";
 import { photoWarnings } from "./photo-check";
+import { decodePhoto } from "./decode.js";
 import { showSteps } from "./steps.js";
 import { alphaBounds } from "./frame.js";
 import { detachFiles } from "./project-file.js";
@@ -203,7 +204,16 @@ import { setupDrag } from "./drag";
 import { setupOCR, drawOCR, normalizeOCR } from "./ocr";
 import { setupRules } from "./rules";
 import { setupPresets } from "./presets";
-import { cutout, setFullModel } from "./cutout";
+import {
+  cutout,
+  addWeights,
+  downloadWeights,
+  storedWeights,
+  clearWeights,
+  modelReady,
+  lastDevice,
+} from "./cutout";
+import { normalizeModel, variants, detectGPU, recommend } from "./model-spec";
 
 const keys =
   "size scale mode diff title pos ink font width corner pattern format".split(
@@ -221,27 +231,67 @@ const workflow = setupWorkflow($("workflow"), preview);
 const layers = setupLayers($("layers"), preview);
 const seo = setupSEO($("seo"), preview);
 const tone = setupEnhance($("enhance"), preview, () =>
-  load(current.files[idx]),
+  decodePhoto(current.files[idx]),
 );
 const shadow = setupShadow($("shadow"), preview);
-let loadedFull = false;
-$("weightsFile").onchange = async (e) => {
-  const input = e.target;
-  if (!input.files.length) return;
-  input.disabled = true;
-  $("weightsStatus").textContent = "正在校验模型…";
+const weightControls = ["weightsGet", "weightsClear", "weightsFile"];
+let shownDevice = null;
+async function describeWeights(message = "") {
+  const saved = await storedWeights();
+  shownDevice = lastDevice();
+  $("weightsClear").hidden = !saved.length;
+  $("weightsStatus").textContent = [
+    message,
+    saved.length
+      ? "已保存 " + saved.map((id) => variants[id].label).join("、")
+      : "",
+    shownDevice
+      ? "当前推理：" + (shownDevice === "webgpu" ? "WebGPU" : "CPU，较慢")
+      : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+async function loadWeights(task) {
+  weightControls.forEach((id) => ($(id).disabled = true));
   try {
-    await setFullModel(input.files[0]);
-    loadedFull = true;
-    $("weightsStatus").textContent = "完整版校验通过，可在背景设置中启用。";
+    const { id, warning } = await task();
+    await describeWeights(
+      [variants[id].label + " 校验通过", warning].filter(Boolean).join("，"),
+    );
     preview();
   } catch (err) {
     $("weightsStatus").textContent = err.message;
   } finally {
-    input.value = "";
-    input.disabled = false;
+    weightControls.forEach((id) => ($(id).disabled = false));
   }
+}
+$("weightsFile").onchange = (e) => {
+  const [file] = e.target.files;
+  e.target.value = "";
+  if (!file) return;
+  $("weightsStatus").textContent = "正在校验模型…";
+  loadWeights(() => addWeights(file));
 };
+$("weightsGet").onclick = () =>
+  loadWeights(() =>
+    downloadWeights((received, total) => {
+      $("weightsStatus").textContent =
+        "正在下载 " + Math.floor((received * 100) / total) + "%";
+    }),
+  );
+$("weightsClear").onclick = async () => {
+  if (!confirm("删除已下载的 RMBG-1.4？再次使用需重新下载。")) return;
+  await clearWeights();
+  await describeWeights("已删除");
+  preview();
+};
+detectGPU().then((gpu) => {
+  const v = variants[recommend(gpu)];
+  $("weightsGet").textContent =
+    "下载 " + v.label + "（" + Math.round(v.bytes / 1048576) + " MiB）";
+});
+describeWeights();
 let mask = [];
 function capture() {
   return {
@@ -250,7 +300,7 @@ function capture() {
     cover: $("cover").checked,
     trim: $("trim").checked,
     hd: $("hd").checked,
-    full: $("full").checked,
+    model: val("net"),
     shadow: shadow.get(),
     enhance: tone.get(),
     logoData,
@@ -299,7 +349,7 @@ function normalize(data) {
     cover: data.cover === true,
     trim: data.trim === true,
     hd: data.hd === true,
-    full: data.full === true,
+    model: normalizeModel(data),
     shadow: normalizeShadow(data.shadow),
     enhance: normalizeEnhance(data.enhance),
     ocr: normalizeOCR(data.ocr),
@@ -345,7 +395,7 @@ function populate(value) {
   $("trim").checked = data.trim;
   $("hd").checked = data.hd;
   tone.set(data.enhance);
-  $("full").checked = data.full;
+  $("net").value = data.model;
   shadow.set(data.shadow);
   updateLogo(data.logoData);
   drag.set(data.offset);
@@ -383,10 +433,10 @@ function isAI(d) {
 }
 const diagnostics = new WeakMap();
 async function render(p, i, d, { raw = false, base = false, boxes = {} } = {}) {
-  const originalImage = await load(p.files[i]);
+  const originalImage = await decodePhoto(p.files[i]);
   const img =
     !raw && (base || d.workflow.includes("subject")) && isAI(d)
-      ? await cutout(p.files[i], d.mode === "kit", d.hd, originalImage, d.full)
+      ? await cutout(p.files[i], d.mode === "kit", d.hd, originalImage, d.model)
       : originalImage;
   const s = +d.size;
   const c = document.createElement("canvas");
@@ -781,9 +831,9 @@ $("paint").onclick = async () => {
     d = capture();
   $("paint").disabled = true;
   try {
-    const img = await load(file),
+    const img = await decodePhoto(file),
       result = isAI(d)
-        ? await cutout(file, d.mode === "kit", d.hd, img, d.full)
+        ? await cutout(file, d.mode === "kit", d.hd, img, d.model)
         : img;
     if (draft !== target) return;
     const k = Math.min(1, 2000 / Math.max(img.width, img.height)),
@@ -857,7 +907,7 @@ async function preview() {
       d = routed ? normalize(preset.settings) : capture();
     $("modelOption").hidden = $("edgeOption").hidden;
     $("models").hidden = !isAI(d) && $("edgeOption").hidden;
-    if (isAI(d) && d.full && !loadedFull) $("models").open = true;
+    if (isAI(d) && !modelReady(d.model)) $("models").open = true;
     $("busy").hidden = !isAI(d) || original || !d.workflow.includes("subject");
     const next = previewQueue.then(() => {
       if (v === version)
@@ -892,6 +942,7 @@ async function preview() {
           baseName(current, idx, d);
     $("check").classList.toggle("warn", !!warnings.length);
     $("check").title = $("check").textContent;
+    if (lastDevice() !== shownDevice) describeWeights();
   } catch (e) {
     if (v === version) {
       $("stage").textContent = "预览失败 · " + e.message;
@@ -905,7 +956,7 @@ $("edit").onchange = preview;
 $("rules").oninput = (e) => {
   if (
     keys.includes(e.target.id) ||
-    ["cover", "trim", "hd", "full"].includes(e.target.id)
+    ["cover", "trim", "hd", "net"].includes(e.target.id)
   )
     preview();
 };

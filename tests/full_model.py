@@ -19,15 +19,15 @@ with sync_playwright() as pw:
     page.wait_for_selector("#busy", state="hidden")
     get = lambda: page.eval_on_selector("#stage canvas", "c=>c.toDataURL()")
     lite = get()
-    page.check("#full")
+    page.select_option("#net", "u2net")
     page.wait_for_selector('#stage:has-text("请先")')
     page.set_input_files("#weightsFile", dict(name="bad.onnx",mimeType="application/octet-stream",buffer=b"bad"))
-    page.wait_for_selector('#weightsStatus:has-text("不匹配")')
+    page.wait_for_selector('#weightsStatus:has-text("无法识别")')
     page.set_input_files("#weightsFile", os.environ["PIC_FULL"])
     page.wait_for_selector('#weightsStatus:has-text("校验通过")')
     page.wait_for_selector('#stage canvas[width="1200"]')
     assert get() != lite
-    page.uncheck("#full")
+    page.select_option("#net", "lite")
     page.wait_for_selector("#busy", state="hidden")
     assert get() == lite
     assert not errors, errors

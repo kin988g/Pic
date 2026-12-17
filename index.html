@@ -105,14 +105,23 @@
       <details id="models" hidden>
         <summary>本地抠图模型</summary>
         <small
-          >可选 rembg v0.0.0 的 u2net.onnx（168
-          MiB）。仅当前页面有效，商用前请核对授权。</small
+          >RMBG-1.4 由 BRIA AI
+          发布，许可仅限非商业用途。下载后保存在当前浏览器，有 WebGPU 时每张不到
+          1 秒，否则约 10 秒。</small
+        >
+        <button type="button" id="weightsGet">下载 RMBG-1.4</button
+        ><button type="button" id="weightsClear" hidden>删除已下载模型</button>
+        <small
+          >无法连接 HuggingFace 时，可另行下载 RMBG-1.4 onnx 目录中的
+          model_fp16.onnx、model.onnx 或 model_quantized.onnx
+          后在此载入。也可载入 rembg v0.0.0 的 u2net.onnx（168
+          MiB，仅当前页面有效）。</small
         >
         <input
           type="file"
           id="weightsFile"
           accept=".onnx"
-          aria-label="加载完整版模型"
+          aria-label="载入本地模型文件"
         />
         <p id="weightsStatus" role="status"></p>
       </details>
@@ -144,8 +153,11 @@
               <option value="kit">AI 套装 · 浅色背景多零件</option>
             </select>
             <label id="modelOption" hidden
-              ><input type="checkbox" id="full" />使用完整版
-              U²-Net（较慢）</label
+              >抠图模型<select id="net">
+                <option value="lite">U²-NetP 轻量（内置）</option>
+                <option value="u2net">U²-Net 完整（需载入）</option>
+                <option value="rmbg">RMBG-1.4 高精度（仅限非商用）</option>
+              </select></label
             >
             <label id="edgeOption" hidden>
               <input type="checkbox" id="hd" />按原图精修边缘（较慢）

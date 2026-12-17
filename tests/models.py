@@ -42,11 +42,11 @@ def benchmark(weights):
             if full:
                 page.set_input_files("#testModel", path)
                 page.eval_on_selector("#testModel", """async input => {
-                    const {setFullModel} = await import('/cutout.js')
-                    await setFullModel(input.files[0])
+                    const {addWeights} = await import('/cutout.js')
+                    await addWeights(input.files[0])
                 }""")
             for kit in (False, True):
-                result = mask(page, photo, kit, full=full)
+                result = mask(page, photo, kit, model="u2net" if full else "lite")
                 overlap = count(ImageChops.logical_and(result, reference))
                 union = count(ImageChops.logical_or(result, reference))
                 iou, recall = overlap/union, overlap/count(reference)

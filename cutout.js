@@ -1,46 +1,50 @@
-let worker;
-let counter = 0;
-const pending = new Map();
-const caches = [false, true].map(() => ({
-  masks: new WeakMap(),
-  kits: new WeakMap(),
-}));
-let fullWeights;
-export async function setFullModel(file) {
-  const invalid = "请选择 rembg v0.0.0 原版 u2net.onnx，文件大小或校验值不匹配";
-  if (file?.size !== 175997641) throw Error(invalid);
-  if (!crypto.subtle) throw Error("请使用 HTTPS 或 localhost 校验模型");
-  const bytes = await file.arrayBuffer();
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  const hash = Array.from(new Uint8Array(digest), (x) =>
-    x.toString(16).padStart(2, "0"),
-  ).join("");
-  if (
-    hash !== "8d10d2f3bb75ae3b6d527c77944fc5e7dcd94b29809d47a739a7a728a912b491"
-  )
-    throw Error(invalid);
-  fullWeights = new Blob([bytes]);
-}
+import {
+  detectGPU,
+  identify,
+  models,
+  pick,
+  recommend,
+  variants,
+} from "./model-spec.js";
+import { decodePhoto } from "./decode.js";
 
-function submit(payload, transfers) {
-  if (!worker) {
-    worker = new Worker(new URL("./cutout.worker.js", import.meta.url), {
-      type: "module",
+const engines = {};
+let counter = 0;
+const memo = {};
+function resetCache(model) {
+  memo[model] = { masks: new WeakMap(), kits: new WeakMap() };
+}
+Object.keys(models).forEach(resetCache);
+
+function spawn(kind) {
+  return kind === "rmbg"
+    ? new Worker(new URL("./rmbg.worker.js", import.meta.url), {
+        type: "module",
+      })
+    : new Worker(new URL("./cutout.worker.js", import.meta.url), {
+        type: "module",
+      });
+}
+function submit(kind, payload, transfers) {
+  if (!engines[kind]) {
+    const engine = (engines[kind] = {
+      worker: spawn(kind),
+      pending: new Map(),
     });
-    worker.onmessage = ({ data: { id, error, alpha } }) => {
-      const job = pending.get(id);
-      pending.delete(id);
-      if (error) job.reject(new Error(error));
-      else job.resolve(alpha);
+    engine.worker.onmessage = ({ data }) => {
+      const job = engine.pending.get(data.id);
+      engine.pending.delete(data.id);
+      if (data.error) job.reject(new Error(data.error));
+      else job.resolve(data);
     };
-    worker.onerror = () => {
-      worker.terminate();
-      worker = null;
-      for (const job of pending.values())
+    engine.worker.onerror = () => {
+      engine.worker.terminate();
+      delete engines[kind];
+      for (const job of engine.pending.values())
         job.reject(new Error("无法加载抠图引擎"));
-      pending.clear();
     };
   }
+  const { worker, pending } = engines[kind];
   return new Promise((resolve, reject) => {
     const id = counter++;
     pending.set(id, { resolve, reject });
@@ -48,10 +52,152 @@ function submit(payload, transfers) {
   });
 }
 
-function predict(rgba, full) {
-  return submit({ rgba, weightsFile: full ? fullWeights : undefined }, [
-    rgba.buffer,
-  ]);
+// Verified weights in memory. RMBG files also persist in Cache Storage, which
+// is verified again on first use because site data can be altered on disk.
+const weights = {};
+const store = "pic-models-v1";
+let stored = new Set();
+let device = null;
+
+async function sha256(buffer) {
+  if (!crypto.subtle) throw Error("请使用 HTTPS 或 localhost 校验模型");
+  const digest = await crypto.subtle.digest("SHA-256", buffer);
+  return Array.from(new Uint8Array(digest), (x) =>
+    x.toString(16).padStart(2, "0"),
+  ).join("");
+}
+function openStore() {
+  if (!globalThis.caches) throw Error("浏览器不支持本地模型缓存");
+  return caches.open(store);
+}
+async function persist(id, blob) {
+  try {
+    await (await openStore()).put(variants[id].url, new Response(blob));
+    stored.add(id);
+  } catch {
+    return "模型可用，但浏览器未能保存，刷新后需重新载入";
+  }
+}
+function accept(id, blob) {
+  weights[id] = blob;
+  resetCache(variants[id].model);
+}
+
+export async function addWeights(file) {
+  const invalid =
+    "无法识别该模型。请选择 rembg v0.0.0 的 u2net.onnx，或 RMBG-1.4 onnx 目录下的 model_fp16.onnx、model.onnx、model_quantized.onnx";
+  if (!Object.values(variants).some((v) => v.bytes === file?.size))
+    throw Error(invalid);
+  const bytes = await file.arrayBuffer();
+  const id = identify(bytes.byteLength, await sha256(bytes));
+  if (!id) throw Error(invalid);
+  const blob = new Blob([bytes]);
+  accept(id, blob);
+  const warning = variants[id].url ? await persist(id, blob) : undefined;
+  return { id, warning };
+}
+
+export async function downloadWeights(progress = () => {}) {
+  const id = recommend(await detectGPU());
+  const { url, bytes, sha256: expected } = variants[id];
+  const response = await fetch(url);
+  if (!response.ok) throw Error("下载失败（HTTP " + response.status + "）");
+  const reader = response.body.getReader();
+  const chunks = [];
+  let received = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    received += value.length;
+    progress(received, bytes);
+  }
+  const blob = new Blob(chunks);
+  if (
+    blob.size !== bytes ||
+    (await sha256(await blob.arrayBuffer())) !== expected
+  )
+    throw Error("下载的文件不完整或校验值不匹配，请重试");
+  accept(id, blob);
+  return { id, warning: await persist(id, blob) };
+}
+
+export async function storedWeights() {
+  try {
+    const cache = await openStore();
+    const found = new Set();
+    for (const [id, v] of Object.entries(variants))
+      if (v.url && (await cache.match(v.url))) found.add(id);
+    stored = found;
+  } catch {
+    stored = new Set();
+  }
+  return [...stored];
+}
+
+export async function clearWeights() {
+  if (globalThis.caches) await caches.delete(store);
+  stored = new Set();
+  for (const id of Object.keys(weights))
+    if (variants[id].model === "rmbg") delete weights[id];
+  resetCache("rmbg");
+  engines.rmbg?.worker.terminate();
+  delete engines.rmbg;
+  device = null;
+}
+
+export function modelReady(model) {
+  if (model === "lite") return true;
+  return Object.keys(weights)
+    .concat([...stored])
+    .some((id) => variants[id].model === model);
+}
+
+export const lastDevice = () => device;
+
+async function resolveWeights(model) {
+  if (model === "u2net") {
+    if (!weights.u2net)
+      throw Error("请先在「本地抠图模型」中载入完整版 u2net.onnx");
+    return "u2net";
+  }
+  const gpu = await detectGPU();
+  const available = () => [...new Set([...Object.keys(weights), ...stored])];
+  let id = pick(available(), gpu);
+  if (!id) {
+    await storedWeights();
+    id = pick(available(), gpu);
+  }
+  if (!id) throw Error("请先在「本地抠图模型」中下载或载入 RMBG-1.4");
+  if (!weights[id]) {
+    const cache = await openStore();
+    const blob = await (await cache.match(variants[id].url))?.blob();
+    if (
+      !blob ||
+      blob.size !== variants[id].bytes ||
+      (await sha256(await blob.arrayBuffer())) !== variants[id].sha256
+    ) {
+      await cache.delete(variants[id].url);
+      stored.delete(id);
+      throw Error("已保存的模型文件损坏，请重新下载");
+    }
+    weights[id] = blob;
+  }
+  return id;
+}
+
+async function predict(rgba, model) {
+  if (model === "lite")
+    return (await submit("u2net", { rgba, model }, [rgba.buffer])).alpha;
+  const variant = await resolveWeights(model);
+  const kind = model === "rmbg" ? "rmbg" : "u2net";
+  const reply = await submit(
+    kind,
+    { rgba, model, variant, weights: weights[variant] },
+    [rgba.buffer],
+  );
+  if (reply.device) device = reply.device;
+  return reply.alpha;
 }
 
 // Process tiles with overlapping read margins, keeping the source image
@@ -80,10 +226,11 @@ async function compositeHD(img, mask, output) {
       t.drawImage(mask, -left, -top, width, height);
       const matte = t.getImageData(0, 0, w, h).data;
       const rgba = source.data;
-      const alpha = await submit({ rgba, matte, width: w, height: h, rx, ry }, [
-        rgba.buffer,
-        matte.buffer,
-      ]);
+      const { alpha } = await submit(
+        "u2net",
+        { rgba, matte, width: w, height: h, rx, ry },
+        [rgba.buffer, matte.buffer],
+      );
       t.putImageData(new ImageData(alpha, w, h), 0, 0);
       t.globalCompositeOperation = "source-in";
       t.drawImage(img, left, top, w, h, 0, 0, w, h);
@@ -119,11 +266,11 @@ function backdrop(rgba, size) {
     ? median
     : null;
 }
-async function enrich(primary, rgba, size, full) {
+async function enrich(primary, rgba, size, model) {
   const gray = backdrop(rgba, size);
   if (gray === null) return primary;
   const extra = new Uint8ClampedArray(rgba.length);
-  const weights = new Float32Array(primary.length);
+  const gain = new Float32Array(primary.length);
   let pixels = 0;
   for (let i = 0; i < primary.length; i++) {
     const offset = i * 4;
@@ -133,7 +280,7 @@ async function enrich(primary, rgba, size, full) {
       Math.abs(rgba[offset + 2] - gray),
     );
     const strength = Math.max(0, Math.min(1, (distance - 25) / 23));
-    weights[i] = strength;
+    gain[i] = strength;
     if (strength > 0.75 && primary[i] < 64) pixels++;
     const mix = strength * Math.max(0, 1 - primary[i] / 80);
     for (let c = 0; c < 3; c++)
@@ -142,35 +289,23 @@ async function enrich(primary, rgba, size, full) {
   }
   if (pixels < primary.length * 0.002 || pixels > primary.length * 0.45)
     return primary;
-  const residual = await predict(extra, full);
+  const residual = await predict(extra, model);
   const combined = primary.slice();
   for (let i = 0; i < primary.length; i++)
-    combined[i] = Math.max(primary[i], weights[i] * residual[i]);
+    combined[i] = Math.max(primary[i], gain[i] * residual[i]);
   return combined;
-}
-async function decode(file) {
-  const img = new Image(),
-    url = URL.createObjectURL(file);
-  img.src = url;
-  try {
-    await img.decode();
-  } finally {
-    URL.revokeObjectURL(url);
-  }
-  return img;
 }
 export async function cutout(
   file,
   multi = false,
   hd = false,
   decoded,
-  full = false,
+  model = "lite",
 ) {
-  if (full && !fullWeights)
-    throw Error("请先在批量处理设置中加载完整版 u2net.onnx");
-  const { masks, kits } = caches[full ? 1 : 0];
-  const img = decoded ?? (await decode(file));
-  const size = 320,
+  if (!Object.hasOwn(models, model)) throw Error("未知的抠图模型");
+  const { masks, kits } = memo[model];
+  const img = decoded ?? (await decodePhoto(file));
+  const { size } = models[model],
     mask = document.createElement("canvas");
   mask.width = mask.height = size;
   const ctx = mask.getContext("2d");
@@ -182,7 +317,7 @@ export async function cutout(
     if (!masks.has(file))
       masks.set(
         file,
-        predict(multi ? rgba.slice() : rgba, full).catch((e) => {
+        predict(multi ? rgba.slice() : rgba, model).catch((e) => {
           masks.delete(file);
           throw e;
         }),
@@ -192,7 +327,7 @@ export async function cutout(
         file,
         masks
           .get(file)
-          .then((primary) => enrich(primary, rgba, size, full))
+          .then((primary) => enrich(primary, rgba, size, model))
           .catch((e) => {
             kits.delete(file);
             throw e;
@@ -205,8 +340,8 @@ export async function cutout(
   for (let i = 0; i < alpha.length; i++) matte.data[4 * i + 3] = alpha[i];
   ctx.putImageData(matte, 0, 0);
   const output = document.createElement("canvas");
-  output.width = img.naturalWidth;
-  output.height = img.naturalHeight;
+  output.width = img.naturalWidth || img.width;
+  output.height = img.naturalHeight || img.height;
   const g = output.getContext("2d");
   if (hd) {
     await compositeHD(img, mask, output);
