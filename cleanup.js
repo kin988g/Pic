@@ -7,7 +7,65 @@ const num = (v, fallback, min, max) =>
 export const defaultCleanup = () => ({
   crop: { top: 0, bottom: 0, left: 0, right: 0 },
   regions: [],
+  autoText: false,
+  whitelist: "",
 });
+
+export function parseWhitelist(str) {
+  if (typeof str !== "string") return [];
+  const seen = new Set();
+  const out = [];
+  for (const raw of str.split(/[,，;；\r\n]+/)) {
+    const term = raw.trim().toLowerCase();
+    if (!term || seen.has(term)) continue;
+    seen.add(term);
+    out.push(term);
+  }
+  return out;
+}
+
+export function filterOcrRegions(ocrRows, whitelist = "") {
+  if (!Array.isArray(ocrRows)) return [];
+  const terms = Array.isArray(whitelist)
+    ? [
+        ...new Set(
+          whitelist
+            .filter((t) => typeof t === "string")
+            .map((t) => t.trim().toLowerCase())
+            .filter(Boolean),
+        ),
+      ]
+    : parseWhitelist(whitelist);
+  const out = [];
+  for (const row of ocrRows) {
+    if (!row || typeof row !== "object") continue;
+    const label = typeof row.label === "string" ? row.label.trim() : "";
+    const lower = label.toLowerCase();
+    if (terms.length && lower && terms.some((t) => lower.includes(t))) {
+      continue;
+    }
+    if (
+      !Number.isFinite(row.x) ||
+      !Number.isFinite(row.y) ||
+      !Number.isFinite(row.w) ||
+      !Number.isFinite(row.h) ||
+      row.w <= 0 ||
+      row.h <= 0
+    ) {
+      continue;
+    }
+    out.push({
+      x: row.x,
+      y: row.y,
+      w: row.w,
+      h: row.h,
+      enabled: true,
+      source: "ocr",
+      label: label.slice(0, 80),
+    });
+  }
+  return out;
+}
 
 export function normalizeCleanup(value) {
   if (!value || typeof value !== "object") return defaultCleanup();
@@ -41,12 +99,35 @@ export function normalizeCleanup(value) {
           };
         })
     : [];
-  return { crop: { top, bottom, left, right }, regions };
+  const autoText = value.autoText === true;
+  const whitelist =
+    typeof value.whitelist === "string"
+      ? value.whitelist.trim().slice(0, 500)
+      : "";
+  return { crop: { top, bottom, left, right }, regions, autoText, whitelist };
+}
+
+export function mergeAutoRegions(cleanup, autoRegions) {
+  const base = normalizeCleanup(cleanup);
+  if (!Array.isArray(autoRegions)) return base;
+  const manual = base.regions.filter((r) => r.source !== "ocr");
+  const incoming = autoRegions
+    .filter((r) => r && typeof r === "object")
+    .map((r) => ({
+      ...r,
+      enabled: r.enabled !== false,
+      source: "ocr",
+    }));
+  return normalizeCleanup({
+    ...base,
+    regions: [...manual, ...incoming],
+  });
 }
 
 export function activeCleanup(value) {
   const c = normalizeCleanup(value);
   return (
+    c.autoText ||
     c.crop.top > 0 ||
     c.crop.bottom > 0 ||
     c.crop.left > 0 ||
@@ -61,13 +142,17 @@ export function cleanupSignature(value) {
   const active = c.regions
     .filter((r) => r.enabled)
     .map((r) =>
-      [r.x, r.y, r.w, r.h].map((v) => Math.round(v * 10000)).join(","),
+      [
+        ...[r.x, r.y, r.w, r.h].map((v) => Math.round(v * 10000)),
+        r.source === "ocr" ? 1 : 0,
+      ].join(","),
     )
     .join(";");
   const crop = [c.crop.top, c.crop.bottom, c.crop.left, c.crop.right]
     .map((v) => Math.round(v * 10000))
     .join(",");
-  return crop + "|" + active;
+  const auto = c.autoText ? "auto:" + parseWhitelist(c.whitelist).join(",") : "";
+  return auto ? `${crop}|${active}|${auto}` : `${crop}|${active}`;
 }
 
 function regionRects(cleanup, w, h) {
@@ -128,9 +213,9 @@ function sampleBorderColor(ctx, x, y, rw, rh, w, h) {
 // AI cutout models and flood-fill background removal never treat old text/logos as foreground.
 export function cleanOriginal(source, cleanup) {
   const c = normalizeCleanup(cleanup);
-  if (!activeCleanup(c)) return source;
   const w = source.naturalWidth || source.width;
   const h = source.naturalHeight || source.height;
+  if (!regionRects(c, w, h).length) return source;
   const out = document.createElement("canvas");
   out.width = w;
   out.height = h;
@@ -330,6 +415,10 @@ export function setupCleanup(container, getOriginal, scanText, refresh) {
       <button type="button" data-scan>自动识别并清除原图文字</button>
       <button type="button" data-pick>在原图框选多余区域</button>
     </div>
+    <div class="cleanup-auto">
+      <label><input type="checkbox" data-auto-text>批量逐张自动清除原图文字</label>
+      <input type="text" data-whitelist placeholder="保留词（逗号分隔），如 CIKR, PA66" aria-label="保留词（逗号分隔）">
+    </div>
     <div class="cleanup-quick">
       <button type="button" data-corner>+ 清右上角标</button>
       <button type="button" data-top>+ 清顶部40%图文</button>
@@ -349,6 +438,8 @@ export function setupCleanup(container, getOriginal, scanText, refresh) {
 
   const scanBtn = container.querySelector("[data-scan]");
   const pickBtn = container.querySelector("[data-pick]");
+  const autoTextInput = container.querySelector("[data-auto-text]");
+  const whitelistInput = container.querySelector("[data-whitelist]");
   const cornerBtn = container.querySelector("[data-corner]");
   const topBtn = container.querySelector("[data-top]");
   const resetBtn = container.querySelector("[data-reset]");
@@ -357,6 +448,10 @@ export function setupCleanup(container, getOriginal, scanText, refresh) {
   const cropInputs = [...container.querySelectorAll("[data-crop]")];
 
   function renderUI() {
+    autoTextInput.checked = state.autoText;
+    if (whitelistInput.value !== state.whitelist) {
+      whitelistInput.value = state.whitelist;
+    }
     for (const input of cropInputs) {
       const k = input.dataset.crop;
       const pct = Math.round(state.crop[k] * 100);
@@ -375,6 +470,7 @@ export function setupCleanup(container, getOriginal, scanText, refresh) {
       cb.checked = r.enabled;
       cb.onchange = () => {
         r.enabled = cb.checked;
+        resetBtn.disabled = !activeCleanup(state) && !state.whitelist.trim();
         syncStatus();
         refresh();
       };
@@ -386,22 +482,44 @@ export function setupCleanup(container, getOriginal, scanText, refresh) {
       };
       list.append(row);
     });
-    resetBtn.disabled = !activeCleanup(state);
+    resetBtn.disabled = !activeCleanup(state) && !state.whitelist.trim();
     syncStatus();
   }
 
   function syncStatus() {
     const enabledCount = state.regions.filter((r) => r.enabled).length;
     const cropped = Object.values(state.crop).some((v) => v > 0);
-    if (!enabledCount && !cropped) {
+    const whitelistCount = parseWhitelist(state.whitelist).length;
+    if (!state.autoText && !enabledCount && !cropped) {
       status.textContent = "";
       return;
     }
     const parts = [];
+    if (state.autoText) {
+      parts.push(
+        whitelistCount
+          ? `已启用逐张自动去字（保留 ${whitelistCount} 个关键词）`
+          : "已启用逐张自动去字",
+      );
+    }
     if (cropped) parts.push("已启用裁边");
     if (enabledCount) parts.push(`已屏蔽 ${enabledCount} 处区域`);
     status.textContent = parts.join(" · ") + "（抠图前优先执行）";
   }
+
+  autoTextInput.onchange = () => {
+    state.autoText = autoTextInput.checked;
+    resetBtn.disabled = !activeCleanup(state) && !state.whitelist.trim();
+    syncStatus();
+    refresh();
+  };
+
+  whitelistInput.oninput = () => {
+    state.whitelist = whitelistInput.value;
+    resetBtn.disabled = !activeCleanup(state) && !state.whitelist.trim();
+    syncStatus();
+    refresh();
+  };
 
   for (const input of cropInputs) {
     input.oninput = () => {
@@ -431,24 +549,23 @@ export function setupCleanup(container, getOriginal, scanText, refresh) {
       c.width = 0;
       // Keep manual boxes, replace previous OCR boxes with freshly detected ones
       const manual = state.regions.filter((r) => r.source !== "ocr");
-      const ocrRegions = found.map((row) => ({
-        x: row.x,
-        y: row.y,
-        w: row.w,
-        h: row.h,
-        enabled: true,
-        source: "ocr",
-        label: row.label,
-      }));
+      const ocrRegions = filterOcrRegions(found, state.whitelist);
+      const skipped = found.length - ocrRegions.length;
       state = normalizeCleanup({
         ...state,
         regions: [...manual, ...ocrRegions],
       });
       renderUI();
-      if (!ocrRegions.length) {
+      if (!found.length) {
         status.textContent = "未检测到原图文字，可手动框选多余区域。";
+      } else if (!ocrRegions.length) {
+        status.textContent = `检测到 ${found.length} 处文字，均匹配保留词已跳过。`;
       } else {
-        status.textContent = `已自动识别并清除 ${ocrRegions.length} 处文字（可取消勾选保留本体印字）。`;
+        status.textContent =
+          `已自动识别并清除 ${ocrRegions.length} 处文字` +
+          (skipped
+            ? `（已按保留词跳过 ${skipped} 处）。`
+            : "（可取消勾选保留本体印字）。");
       }
       refresh();
     } catch (e) {

@@ -211,6 +211,9 @@ import {
   cleanupSignature,
   cleanOriginal,
   applyCleanupAlpha,
+  parseWhitelist,
+  filterOcrRegions,
+  mergeAutoRegions,
 } from "./cleanup";
 import { setupRules } from "./rules";
 import { setupPresets } from "./presets";
@@ -463,6 +466,55 @@ function isAI(d) {
 }
 const diagnostics = new WeakMap();
 const cutoutKeys = new WeakMap();
+const autoOcrRaw = new WeakMap();
+const autoOcrFiltered = new WeakMap();
+
+async function detectAutoTextRegions(file, img, whitelist) {
+  const key = parseWhitelist(whitelist).join(",");
+  let byWhitelist = autoOcrFiltered.get(file);
+  if (byWhitelist?.has(key)) return byWhitelist.get(key);
+
+  let rawPromise = autoOcrRaw.get(file);
+  if (!rawPromise) {
+    rawPromise = (async () => {
+      const c = document.createElement("canvas");
+      const w = img.naturalWidth || img.width;
+      const h = img.naturalHeight || img.height;
+      const k = Math.min(1, 1400 / Math.max(w, h));
+      c.width = Math.max(1, Math.round(w * k));
+      c.height = Math.max(1, Math.round(h * k));
+      try {
+        c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+        return await recognize(c);
+      } finally {
+        c.width = 0;
+      }
+    })();
+    autoOcrRaw.set(file, rawPromise);
+  }
+  let rows;
+  try {
+    rows = await rawPromise;
+  } catch (err) {
+    if (autoOcrRaw.get(file) === rawPromise) autoOcrRaw.delete(file);
+    throw err;
+  }
+  const regions = filterOcrRegions(rows, whitelist);
+  if (!byWhitelist) {
+    byWhitelist = new Map();
+    autoOcrFiltered.set(file, byWhitelist);
+  }
+  byWhitelist.set(key, regions);
+  return regions;
+}
+
+async function resolveCleanup(file, img, cleanupConfig) {
+  const cfg = normalizeCleanup(cleanupConfig);
+  if (!cfg.autoText) return cfg;
+  const detected = await detectAutoTextRegions(file, img, cfg.whitelist);
+  return mergeAutoRegions(cfg, detected);
+}
+
 function cutoutKeyFor(file, cleanupConfig) {
   const sig = cleanupSignature(cleanupConfig);
   if (!sig) return file;
@@ -480,10 +532,14 @@ async function render(
   d,
   { raw = false, base = false, cleanedOnly = false, boxes = {} } = {},
 ) {
-  const originalImage = await decodePhoto(p.files[i]);
-  const hasCleanup = !raw && activeCleanup(d.cleanup);
+  const file = p.files[i];
+  const originalImage = await decodePhoto(file);
+  const effectiveCleanup = !raw
+    ? await resolveCleanup(file, originalImage, d.cleanup)
+    : d.cleanup;
+  const hasCleanup = !raw && activeCleanup(effectiveCleanup);
   const cleanedSource = hasCleanup
-    ? cleanOriginal(originalImage, d.cleanup)
+    ? cleanOriginal(originalImage, effectiveCleanup)
     : originalImage;
   const s = +d.size;
   const c = document.createElement("canvas");
@@ -502,7 +558,7 @@ async function render(
     const img =
       !raw && (base || d.workflow.includes("subject")) && isAI(d)
         ? await cutout(
-            cutoutKeyFor(p.files[i], d.cleanup),
+            cutoutKeyFor(file, effectiveCleanup),
             d.mode === "kit",
             d.hd,
             cleanedSource,
@@ -532,7 +588,7 @@ async function render(
       const temp = surface(img, width, height, d);
       const t = temp.getContext("2d");
       if (hasCleanup && d.mode !== "keep")
-        applyCleanupAlpha(t, width, height, d.cleanup);
+        applyCleanupAlpha(t, width, height, effectiveCleanup);
       if (d.mask.length) applyMask(t, cleanedSource, d.mask);
       inspectPhoto(d.mode === "keep" && !d.mask.length ? undefined : temp);
       if (activeEnhance(d.enhance)) {
@@ -909,11 +965,12 @@ $("paint").onclick = async () => {
   $("paint").disabled = true;
   try {
     const rawImg = await decodePhoto(file),
-      hasCleanup = activeCleanup(d.cleanup),
-      img = hasCleanup ? cleanOriginal(rawImg, d.cleanup) : rawImg,
+      effectiveCleanup = await resolveCleanup(file, rawImg, d.cleanup),
+      hasCleanup = activeCleanup(effectiveCleanup),
+      img = hasCleanup ? cleanOriginal(rawImg, effectiveCleanup) : rawImg,
       result = isAI(d)
         ? await cutout(
-            cutoutKeyFor(file, d.cleanup),
+            cutoutKeyFor(file, effectiveCleanup),
             d.mode === "kit",
             d.hd,
             img,
@@ -926,7 +983,7 @@ $("paint").onclick = async () => {
       h = Math.max(1, Math.round(k * img.height));
     const processed = surface(result, w, h, d);
     if (hasCleanup && d.mode !== "keep")
-      applyCleanupAlpha(processed.getContext("2d"), w, h, d.cleanup);
+      applyCleanupAlpha(processed.getContext("2d"), w, h, effectiveCleanup);
     const strokes = await editMask(
       surface(img, w, h, { mode: "keep" }),
       processed,
@@ -997,7 +1054,15 @@ async function preview() {
     $("modelOption").hidden = $("edgeOption").hidden;
     $("models").hidden = !isAI(d) && $("edgeOption").hidden;
     if (isAI(d) && !modelReady(d.model)) $("models").open = true;
-    $("busy").hidden = !isAI(d) || original || !d.workflow.includes("subject");
+    const aiBusy = isAI(d) && d.workflow.includes("subject");
+    const autoTextBusy = !!d.cleanup?.autoText;
+    $("busy").textContent =
+      aiBusy && autoTextBusy
+        ? "自动去字与抠图中…"
+        : autoTextBusy
+          ? "自动识别去字中…"
+          : "AI 抠图中…";
+    $("busy").hidden = original || (!aiBusy && !autoTextBusy);
     const next = previewQueue.then(() => {
       if (v === version)
         return render(current, idx, d, { raw: original, boxes });
