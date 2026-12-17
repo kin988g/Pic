@@ -128,7 +128,8 @@ export async function runExport(items, process) {
     for (const row of batch) delete row.failure;
     update();
     for (const row of batch) {
-      if (paused) await new Promise((resolve) => (wake = resolve));
+      if (paused && !cancelled)
+        await new Promise((resolve) => (wake = resolve));
       if (cancelled) break;
       note.textContent = row.source;
       try {
@@ -159,6 +160,7 @@ export async function runExport(items, process) {
   };
   cancel.onclick = () => {
     cancelled = true;
+    paused = false;
     note.textContent = "正在等待当前图片处理结束。";
     wake?.();
     update();

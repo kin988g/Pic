@@ -20,7 +20,7 @@ export function setupWorkflow(container, refresh) {
       <strong>处理顺序</strong>
       <button type="button" style="padding:4px 8px">恢复默认顺序并启用</button>
     </div>
-    <small>背景固定在最底层。勾选的步骤从上到下执行，后画的内容会覆盖前面重叠的区域。文字替换需要先在下方选好区域。</small>
+    <small>背景固定在最底层。勾选的步骤从上到下执行，后画的内容会覆盖前面重叠的区域。请先在「图层」中识别并勾选要替换的文字。</small>
     <div data-steps style="display:grid;gap:7px"></div>
     <small role="status" style="color:#99500a;background:#fff5e7"></small>`;
 

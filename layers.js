@@ -175,6 +175,7 @@ export function setupLayers(container, refresh) {
   shape.onclick = () => add({ type: "shape" });
   picture.onclick = () => file.click();
   file.onchange = async () => {
+    const target = items;
     const f = file.files[0];
     if (!f) return;
     file.value = "";
@@ -188,7 +189,7 @@ export function setupLayers(container, refresh) {
         reader.readAsDataURL(f);
       });
       await image(src);
-      add({ type: "image", src });
+      if (target === items) add({ type: "image", src });
     } catch {
       warning.hidden = false;
       warning.textContent = "请选择 2 MB 以内的 PNG、JPEG 或 WebP 图片。";

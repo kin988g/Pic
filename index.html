@@ -9,6 +9,7 @@
     <b><i data-lucide="layers"></i> Pic Studio</b><span>商品图工作台</span
     ><small id="status">示例项目</small
     ><button id="open"><i data-lucide="import"></i>导入素材</button
+    ><button id="gallery"><i data-lucide="layout-grid"></i>批量预览</button
     ><button class="blue" id="save">
       <i data-lucide="download"></i>批量导出
     </button>
@@ -25,6 +26,8 @@
     <section>
       <nav>
         <strong id="file"></strong
+        ><button id="single"><i data-lucide="pencil"></i>单图编辑</button
+        ><button id="restore" hidden>取消单图设置</button
         ><button id="compare"><i data-lucide="columns-2"></i>查看原图</button>
       </nav>
       <div class="info">
@@ -36,102 +39,129 @@
           />编辑默认方案（导出仍按规则）</label
         ><small id="busy" hidden>AI 抠图中…</small>
       </div>
+      <div id="singleBar" hidden>
+        仅修改当前图片<button id="discard">放弃</button
+        ><button class="blue" id="accept">保存单图</button>
+      </div>
       <div id="stage"><canvas></canvas></div>
+      <div id="check" role="status"></div>
       <footer>
-        <button id="prev">‹</button><span id="page"></span
-        ><button id="next">›</button>
+        <button id="prev">‹</button>
+        <div id="strip"></div>
+        <span id="page"></span><button id="next">›</button>
       </footer>
     </section>
     <aside id="rules">
       <h3><i data-lucide="sliders-horizontal"></i>批量处理设置</h3>
-      <details>
-        <summary>我的预设</summary>
-        <div id="presets"></div>
-      </details>
-      <article id="routes"></article>
+      <div id="tabs">
+        <button data-tab="basic">基础</button
+        ><button data-tab="content">图层</button
+        ><button data-tab="flow">流程</button
+        ><button data-tab="auto">预设规则</button>
+      </div>
+      <div id="auto">
+        <details open>
+          <summary>我的预设</summary>
+          <div id="presets"></div>
+        </details>
+        <article id="routes"></article>
+      </div>
       <div id="defaults">
-        <article id="drag"></article>
-        <article>
-          <strong>画布与背景</strong>
-          <label
-            >输出尺寸<select id="size">
-              <option>1200</option>
-              <option>800</option>
-              <option>1500</option>
-              <option>2000</option>
+        <div id="basic">
+          <article>
+            <strong>画布与背景</strong>
+            <label
+              >输出尺寸<select id="size">
+                <option>1200</option>
+                <option>800</option>
+                <option>1500</option>
+                <option>2000</option>
+              </select>
+              px 正方形</label
+            >
+            <label
+              >主体缩放<input
+                type="range"
+                id="scale"
+                min="30"
+                max="120"
+                value="90"
+            /></label>
+            <select id="mode">
+              <option value="keep">保留原图 · 填充透明区域</option>
+              <option value="solid">替换边缘相连的纯色背景</option>
+              <option value="ai">AI 智能抠图 · 本地运行</option>
             </select>
-            px 正方形</label
-          >
-          <label
-            >主体缩放<input
-              type="range"
-              id="scale"
-              min="30"
-              max="120"
-              value="90"
-          /></label>
-          <select id="mode">
-            <option value="keep">保留原图 · 填充透明区域</option>
-            <option value="solid">替换边缘相连的纯色背景</option>
-            <option value="ai">AI 智能抠图 · 本地运行</option>
-          </select>
-          <label id="tol" hidden
-            >色差容限<input id="diff" type="range" min="0" max="150" value="40"
-          /></label>
-          <div id="colors"></div>
-        </article>
-        <article id="ocr"></article>
-        <article>
-          <strong>文字图层</strong>
-          <input id="title" placeholder="输入文字或 {商品名称}" />
-          <div id="fields"></div>
-          <label
-            >文字位置<select id="pos">
-              <option>底部</option>
-              <option>顶部</option>
-              <option>居中</option></select
-            ><input type="color" id="ink" value="#192334"
-          /></label>
-          <label
-            >字号 %<input type="range" id="font" min="2" max="12" value="5"
-          /></label>
-          <label
+            <label id="tol" hidden
+              >色差容限<input
+                id="diff"
+                type="range"
+                min="0"
+                max="150"
+                value="40"
+            /></label>
+            <div id="colors"></div>
+          </article>
+          <article id="drag"></article>
+        </div>
+        <div id="content">
+          <article id="layers"></article>
+          <article>
+            <strong>文字图层</strong>
+            <input id="title" placeholder="输入文字或 {商品名称}" />
+            <div id="fields"></div>
+            <label
+              >文字位置<select id="pos">
+                <option>底部</option>
+                <option>顶部</option>
+                <option>居中</option></select
+              ><input type="color" id="ink" value="#192334"
+            /></label>
+            <label
+              >字号 %<input type="range" id="font" min="2" max="12" value="5"
+            /></label>
+            <label
+              ><input
+                type="checkbox"
+                id="cover"
+              />使用背景色覆盖整条文字区域</label
+            >
+          </article>
+          <article>
+            <button id="clearLogo" hidden>移除当前 Logo</button
+            ><strong>品牌 Logo</strong
             ><input
-              type="checkbox"
-              id="cover"
-            />使用背景色覆盖整条文字区域</label
-          >
-        </article>
-        <article>
-          <button id="clearLogo" hidden>移除当前 Logo</button
-          ><strong>品牌 Logo</strong
-          ><input
-            type="file"
-            id="logo"
-            accept="image/png,image/jpeg,image/webp"
-          />
-          <label
-            >位置<select id="corner">
-              <option>左上</option>
-              <option>右上</option>
-              <option>左下</option>
-              <option>右下</option>
-            </select></label
-          >
-          <label
-            >宽度 %<input type="range" id="width" min="5" max="40" value="15"
-          /></label>
-        </article>
-        <article>
-          <strong>导出命名</strong
-          ><input id="pattern" value="{SKU}_{序号}" /><label
-            >图片格式<select id="format">
-              <option>webp</option>
-              <option>jpeg</option>
-              <option>png</option>
-            </select></label
-          >
-        </article>
+              type="file"
+              id="logo"
+              accept="image/png,image/jpeg,image/webp"
+            />
+            <label
+              >位置<select id="corner">
+                <option>左上</option>
+                <option>右上</option>
+                <option>左下</option>
+                <option>右下</option>
+              </select></label
+            >
+            <label
+              >宽度 %<input type="range" id="width" min="5" max="40" value="15"
+            /></label>
+          </article>
+          <article id="ocr"></article>
+        </div>
+        <div id="flow">
+          <article id="workflow"></article>
+          <article>
+            <strong>导出命名</strong
+            ><input id="pattern" value="{SKU}_{序号}" /><label
+              >图片格式<select id="format">
+                <option>webp</option>
+                <option>jpeg</option>
+                <option>png</option>
+              </select></label
+            >
+          </article>
+        </div>
       </div>
     </aside>
   </main>
