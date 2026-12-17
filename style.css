@@ -801,3 +801,76 @@ body:has(#welcome:not([hidden])) header :is(#gallery, #scope, #save) {
 #collage input:disabled {
   opacity: 0.55;
 }
+#models .model-group {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fafbfd;
+}
+#models .model-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+#models .model-group-head strong {
+  font-size: 12px;
+}
+#models .model-group small {
+  background: transparent;
+  padding: 0;
+  line-height: 1.5;
+}
+#models .model-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+#models .model-actions button {
+  padding: 6px 10px;
+  font-size: 12px;
+}
+.license-badge {
+  display: inline-block;
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 6px;
+  line-height: 1.4;
+}
+.license-badge.commercial {
+  background: #e6f6ec;
+  color: #166534;
+}
+.license-badge.noncommercial {
+  background: #fff1e6;
+  color: #b45309;
+}
+#models .saved-models {
+  display: grid;
+  gap: 6px;
+  margin-top: 10px;
+}
+#models .saved-model-item {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #f6f8fc;
+  font-size: 12px;
+}
+#models .saved-model-name {
+  font-weight: 500;
+  margin-right: auto;
+}
+#models .saved-model-item em {
+  margin: 0;
+  font-size: 11px;
+}

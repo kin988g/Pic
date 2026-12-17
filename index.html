@@ -108,25 +108,45 @@
       </div>
       <details id="models" hidden>
         <summary>本地抠图模型</summary>
-        <small
-          >RMBG-1.4 由 BRIA AI
-          发布，许可仅限非商业用途。下载后保存在当前浏览器，有 WebGPU 时每张不到
-          1 秒，否则约 10 秒。</small
-        >
-        <button type="button" id="weightsGet">下载 RMBG-1.4</button
-        ><button type="button" id="weightsClear" hidden>删除已下载模型</button>
-        <small
-          >无法连接 HuggingFace 时，可另行下载 RMBG-1.4 onnx 目录中的
-          model_fp16.onnx、model.onnx 或 model_quantized.onnx
-          后在此载入。也可载入 rembg v0.0.0 的 u2net.onnx（168
-          MiB，仅当前页面有效）。</small
-        >
-        <input
-          type="file"
-          id="weightsFile"
-          accept=".onnx"
-          aria-label="载入本地模型文件"
-        />
+        <div class="model-group">
+          <div class="model-group-head">
+            <strong>可商用模型（IS-Net / BiRefNet 本地载入）</strong>
+            <span class="license-badge commercial">[可商用]</span>
+          </div>
+          <small
+            >支持从本机载入 1024px 可商用 ONNX
+            权重：IS-Net（isnet-general-use.onnx，Apache-2.0）或
+            BiRefNet-lite（birefnet*.onnx，MIT），载入后保存在当前浏览器并支持
+            WebGPU 加速；亦可载入 rembg v0.0.0 的
+            u2net.onnx（Apache-2.0，仅当前页面有效）。</small
+          >
+          <input
+            type="file"
+            id="weightsFile"
+            accept=".onnx"
+            aria-label="载入本地模型文件"
+          />
+        </div>
+        <div class="model-group">
+          <div class="model-group-head">
+            <strong>RMBG-1.4（仅非商用）</strong>
+            <span class="license-badge noncommercial">[仅非商用]</span>
+          </div>
+          <small
+            >RMBG-1.4 由 BRIA AI 发布，采用 bria-rmbg-1.4
+            许可，仅限非商业用途。下载后保存在当前浏览器，有 WebGPU 时每张不到 1
+            秒，否则约 10 秒；无法连接 HuggingFace
+            时，亦可通过上方文件框载入 model_fp16.onnx、model.onnx 或
+            model_quantized.onnx。</small
+          >
+          <div class="model-actions">
+            <button type="button" id="weightsGet">下载 RMBG-1.4</button
+            ><button type="button" id="weightsClear" hidden>
+              删除已保存模型
+            </button>
+          </div>
+        </div>
+        <div id="weightsList" class="saved-models" hidden></div>
         <p id="weightsStatus" role="status"></p>
       </details>
       <div id="defaults">
@@ -161,8 +181,14 @@
             </select>
             <label id="modelOption" hidden
               >抠图模型<select id="net">
-                <option value="lite">U²-NetP 轻量（内置）</option>
-                <option value="u2net">U²-Net 完整（需载入）</option>
+                <option value="lite">U²-NetP 轻量（内置 · 可商用）</option>
+                <option value="u2net">U²-Net 完整（需载入 · 可商用）</option>
+                <option value="isnet">
+                  IS-Net 通用高精度（Apache-2.0 可商用）
+                </option>
+                <option value="birefnet">
+                  BiRefNet-lite 高精度（MIT 可商用）
+                </option>
                 <option value="rmbg">RMBG-1.4 高精度（仅限非商用）</option>
               </select></label
             >
