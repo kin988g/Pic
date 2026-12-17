@@ -151,6 +151,153 @@ async function image(src) {
   return img;
 }
 
+function estimateTextMetrics(text, fontPx, maxWidth, maxHeight) {
+  const safeFont = Math.max(1, fontPx);
+  const safeW = Math.max(1, maxWidth);
+  function layout(size) {
+    const paragraphs = String(text).split(/\r?\n/);
+    let lineCount = 0;
+    let widest = 0;
+    for (const para of paragraphs) {
+      let lineW = 0;
+      for (const ch of para) {
+        const cw =
+          /[\u3000-\u9fff\uf900-\ufaff\uff00-\uffef]/.test(ch)
+            ? size * 1.0
+            : /\s/.test(ch)
+              ? size * 0.35
+              : size * 0.6;
+        if (lineW > 0 && lineW + cw > safeW) {
+          widest = Math.max(widest, lineW);
+          lineCount++;
+          lineW = cw;
+        } else {
+          lineW += cw;
+        }
+      }
+      widest = Math.max(widest, lineW);
+      lineCount++;
+    }
+    return {
+      size,
+      width: widest,
+      height: Math.max(1, lineCount) * size * 1.2,
+    };
+  }
+  let res = layout(safeFont);
+  if (res.height > maxHeight || res.width > safeW) {
+    let low = 1;
+    let high = safeFont;
+    for (let i = 0; i < 9; i++) {
+      const mid = (low + high) / 2;
+      const attempt = layout(mid);
+      if (attempt.height > maxHeight || attempt.width > safeW) high = mid;
+      else low = mid;
+    }
+    res = layout(low);
+  }
+  return res;
+}
+
+function measureTextBox(ctx, text, fontPx, maxW, maxH, weight) {
+  if (ctx && typeof ctx.measureText === "function") {
+    ctx.save?.();
+    try {
+      const layout = fitText(ctx, text, fontPx, maxW, maxH, weight);
+      return {
+        size: layout.size,
+        width: Math.min(maxW, layout.width),
+        height: layout.height,
+      };
+    } finally {
+      ctx.restore?.();
+    }
+  }
+  const est = estimateTextMetrics(text, fontPx, maxW, maxH);
+  return {
+    size: est.size,
+    width: Math.min(maxW, est.width),
+    height: est.height,
+  };
+}
+
+// Measure the lowest bottom edge (in pixels) occupied by visible upper-canvas
+// content (y < 0.6 and bottom < 0.75): text, shape, table layers (after
+// collapsing empty rows), plus an optional top header title.
+export function measureTopContentBottom(
+  s,
+  layers,
+  expand = (str) => str,
+  options = {},
+) {
+  if (!Number.isFinite(s) || s <= 0) return 0;
+  const fn = typeof expand === "function" ? expand : (str) => str;
+  const ctx = options?.ctx || null;
+  const items = normalizeLayers(layers);
+  let maxBottom = 0;
+
+  for (const l of items) {
+    if (!l.visible || !l.opacity) continue;
+    if (l.type !== "text" && l.type !== "shape" && l.type !== "table") continue;
+    if (l.y >= 0.6) continue;
+
+    const y = l.y * s;
+    let w = l.width * s;
+    let h = l.height * s;
+
+    if (l.type === "text") {
+      const text = String(fn(l.text) ?? "");
+      if (!text.trim()) continue;
+      const box = measureTextBox(ctx, text, s * l.font, w, s * 0.5, l.weight);
+      w = box.width;
+      h = box.height;
+    } else if (l.type === "table") {
+      const visibleRows = parseTableRows(l.rows, fn, l.hideEmpty);
+      if (!visibleRows.length) continue;
+      const rowH = l.rowHeight * s;
+      const borderH = (2 * s) / 1024;
+      h = visibleRows.length * rowH + borderH;
+    }
+
+    const angle = (l.rotation * Math.PI) / 180;
+    const rh = angle
+      ? w * Math.abs(Math.sin(angle)) + h * Math.abs(Math.cos(angle))
+      : h;
+    const bottom = y + rh / 2;
+    if (bottom < s * 0.75 && bottom > maxBottom) {
+      maxBottom = bottom;
+    }
+  }
+
+  const header = options?.header;
+  if (header && header.pos === "顶部") {
+    const hText = String(header.text ?? "");
+    if (hText.trim() || header.cover) {
+      const offsetY = Number.isFinite(header.offsetY) ? header.offsetY : 0;
+      const centerFrac = 0.12 + offsetY;
+      if (centerFrac < 0.6) {
+        const fontPx =
+          (s * (Number.isFinite(header.font) ? header.font : 5)) / 100;
+        const box = measureTextBox(
+          ctx,
+          hText,
+          fontPx,
+          s * 0.94,
+          s * 0.2,
+          "bold",
+        );
+        const pad = header.cover ? box.size * 0.2 : 0;
+        const bottom = centerFrac * s + box.height / 2 + pad;
+        if (bottom < s * 0.75 && bottom > maxBottom) {
+          maxBottom = bottom;
+        }
+      }
+    }
+  }
+
+  return maxBottom;
+}
+
 export async function drawLayers(ctx, s, layers, expand, boxes = {}) {
   const items = normalizeLayers(layers);
   for (const [i, l] of items.entries()) {
