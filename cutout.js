@@ -1,12 +1,17 @@
 import {
+  LOCAL_MODEL_MAX_BYTES,
+  LOCAL_MODEL_MIN_BYTES,
+  classifyLocalModel,
   detectGPU,
-  identify,
+  isValidOnnxHeader,
   models,
   pick,
   recommend,
+  storageKey,
   variants,
 } from "./model-spec.js";
 import { decodePhoto } from "./decode.js";
+import { modelManager } from "./onnx-pool.js";
 
 const engines = {};
 let counter = 0;
@@ -16,8 +21,31 @@ function resetCache(model) {
 }
 Object.keys(models).forEach(resetCache);
 
+const HD_ENGINE = "cutout-hd";
+const isHDModel = (model) => (models[model]?.size ?? 0) >= 1024;
+
+function terminateHD() {
+  const engine = engines[HD_ENGINE];
+  if (!engine) return;
+  delete engines[HD_ENGINE];
+  engine.worker.terminate();
+  for (const job of engine.pending.values())
+    job.reject(new Error("抠图引擎已释放以回收显存"));
+  device = null;
+}
+
+modelManager.register(HD_ENGINE, {
+  release: () => {
+    terminateHD();
+  },
+});
+
+export function releaseCutoutEngine() {
+  return modelManager.release(HD_ENGINE);
+}
+
 function spawn(kind) {
-  return kind === "rmbg"
+  return kind === HD_ENGINE
     ? new Worker(new URL("./rmbg.worker.js", import.meta.url), {
         type: "module",
       })
@@ -33,6 +61,7 @@ function submit(kind, payload, transfers) {
     });
     engine.worker.onmessage = ({ data }) => {
       const job = engine.pending.get(data.id);
+      if (!job) return;
       engine.pending.delete(data.id);
       if (data.error) job.reject(new Error(data.error));
       else job.resolve(data);
@@ -52,8 +81,8 @@ function submit(kind, payload, transfers) {
   });
 }
 
-// Verified weights in memory. RMBG files also persist in Cache Storage, which
-// is verified again on first use because site data can be altered on disk.
+// Verified weights in memory. RMBG and local commercial models (IS-Net /
+// BiRefNet) also persist in Cache Storage and are re-validated on load.
 const weights = {};
 const store = "pic-models-v1";
 let stored = new Set();
@@ -71,8 +100,10 @@ function openStore() {
   return caches.open(store);
 }
 async function persist(id, blob) {
+  const key = storageKey(id);
+  if (!key) return undefined;
   try {
-    await (await openStore()).put(variants[id].url, new Response(blob));
+    await (await openStore()).put(key, new Response(blob));
     stored.add(id);
   } catch {
     return "模型可用，但浏览器未能保存，刷新后需重新载入";
@@ -83,17 +114,64 @@ function accept(id, blob) {
   resetCache(variants[id].model);
 }
 
+const commercialTargetMap = {
+  isnet: "isnet-local",
+  birefnet: "birefnet-local",
+};
+
 export async function addWeights(file) {
   const invalid =
-    "无法识别该模型。请选择 rembg v0.0.0 的 u2net.onnx，或 RMBG-1.4 onnx 目录下的 model_fp16.onnx、model.onnx、model_quantized.onnx";
-  if (!Object.values(variants).some((v) => v.bytes === file?.size))
-    throw Error(invalid);
+    "无法识别该模型。请选择可商用 IS-Net（isnet*.onnx）、BiRefNet（birefnet*.onnx）、rembg v0.0.0 的 u2net.onnx，或 RMBG-1.4 onnx 目录下的 model_fp16.onnx、model.onnx、model_quantized.onnx";
+  if (!file || typeof file.arrayBuffer !== "function") throw Error(invalid);
+  const matchesOfficialSize = Object.values(variants).some(
+    (v) => typeof v.bytes === "number" && v.bytes === file.size,
+  );
+  const localCandidate = !matchesOfficialSize
+    ? classifyLocalModel(file.name, file.size)
+    : undefined;
+  if (!matchesOfficialSize && !localCandidate) throw Error(invalid);
+
   const bytes = await file.arrayBuffer();
-  const id = identify(bytes.byteLength, await sha256(bytes));
+  let id;
+  if (matchesOfficialSize) {
+    const hash = await sha256(bytes);
+    id = classifyLocalModel(file.name, bytes.byteLength, hash);
+  } else {
+    id = classifyLocalModel(file.name, bytes.byteLength);
+  }
   if (!id) throw Error(invalid);
+  if (variants[id].local) {
+    const header = new Uint8Array(bytes, 0, Math.min(64, bytes.byteLength));
+    if (!isValidOnnxHeader(header))
+      throw Error("无法识别该模型：文件已损坏或不是有效的 ONNX 格式");
+  }
   const blob = new Blob([bytes]);
   accept(id, blob);
-  const warning = variants[id].url ? await persist(id, blob) : undefined;
+  const warning = storageKey(id) ? await persist(id, blob) : undefined;
+  return { id, warning };
+}
+
+export async function addCustomCommercialModel(file, targetModel) {
+  if (!targetModel) return addWeights(file);
+  const id = commercialTargetMap[targetModel];
+  if (!id) throw Error("仅支持载入 IS-Net 或 BiRefNet 可商用模型");
+  if (!file || typeof file.arrayBuffer !== "function")
+    throw Error("请选择有效的本地 .onnx 模型文件");
+  if (!/\.onnx$/i.test(String(file.name || "").trim()))
+    throw Error("仅支持 .onnx 格式的模型文件");
+  if (
+    !Number.isFinite(file.size) ||
+    file.size < LOCAL_MODEL_MIN_BYTES ||
+    file.size > LOCAL_MODEL_MAX_BYTES
+  )
+    throw Error("模型文件体积超出安全范围（需在 10 MiB 至 600 MiB 之间）");
+  const bytes = await file.arrayBuffer();
+  const header = new Uint8Array(bytes, 0, Math.min(64, bytes.byteLength));
+  if (!isValidOnnxHeader(header))
+    throw Error("模型文件已损坏或不是有效的 ONNX 格式");
+  const blob = new Blob([bytes]);
+  accept(id, blob);
+  const warning = await persist(id, blob);
   return { id, warning };
 }
 
@@ -126,8 +204,10 @@ export async function storedWeights() {
   try {
     const cache = await openStore();
     const found = new Set();
-    for (const [id, v] of Object.entries(variants))
-      if (v.url && (await cache.match(v.url))) found.add(id);
+    for (const id of Object.keys(variants)) {
+      const key = storageKey(id);
+      if (key && (await cache.match(key))) found.add(id);
+    }
     stored = found;
   } catch {
     stored = new Set();
@@ -135,51 +215,94 @@ export async function storedWeights() {
   return [...stored];
 }
 
-export async function clearWeights() {
+export function loadedWeights() {
+  return [...new Set([...Object.keys(weights), ...stored])];
+}
+
+export async function clearWeights(targetId) {
+  if (targetId && variants[targetId]) {
+    const key = storageKey(targetId);
+    if (key && globalThis.caches) {
+      try {
+        await (await openStore()).delete(key);
+      } catch {
+        // Ignore cache delete failures during cleanup.
+      }
+    }
+    stored.delete(targetId);
+    delete weights[targetId];
+    const targetModel = variants[targetId].model;
+    resetCache(targetModel);
+    if (isHDModel(targetModel)) await modelManager.release(HD_ENGINE);
+    return;
+  }
   if (globalThis.caches) await caches.delete(store);
   stored = new Set();
   for (const id of Object.keys(weights))
-    if (variants[id].model === "rmbg") delete weights[id];
-  resetCache("rmbg");
-  engines.rmbg?.worker.terminate();
-  delete engines.rmbg;
-  device = null;
+    if (storageKey(id)) delete weights[id];
+  for (const model of Object.keys(models))
+    if (isHDModel(model)) resetCache(model);
+  await modelManager.release(HD_ENGINE);
 }
 
 export function modelReady(model) {
   if (model === "lite") return true;
   return Object.keys(weights)
     .concat([...stored])
-    .some((id) => variants[id].model === model);
+    .some((id) => variants[id]?.model === model);
 }
 
 export const lastDevice = () => device;
 
+const missingPrompt = {
+  u2net: "请先在「本地抠图模型」中载入完整版 u2net.onnx",
+  isnet:
+    "请先在「本地抠图模型」中载入可商用 IS-Net（isnet-general-use.onnx）",
+  birefnet:
+    "请先在「本地抠图模型」中载入可商用 BiRefNet-lite（birefnet*.onnx）",
+  rmbg: "请先在「本地抠图模型」中下载或载入 RMBG-1.4",
+};
+
 async function resolveWeights(model) {
   if (model === "u2net") {
-    if (!weights.u2net)
-      throw Error("请先在「本地抠图模型」中载入完整版 u2net.onnx");
+    if (!weights.u2net) throw Error(missingPrompt.u2net);
     return "u2net";
   }
   const gpu = await detectGPU();
   const available = () => [...new Set([...Object.keys(weights), ...stored])];
-  let id = pick(available(), gpu);
+  let id = pick(available(), gpu, model);
   if (!id) {
     await storedWeights();
-    id = pick(available(), gpu);
+    id = pick(available(), gpu, model);
   }
-  if (!id) throw Error("请先在「本地抠图模型」中下载或载入 RMBG-1.4");
+  if (!id) throw Error(missingPrompt[model] || "请先载入所需抠图模型");
   if (!weights[id]) {
     const cache = await openStore();
-    const blob = await (await cache.match(variants[id].url))?.blob();
-    if (
-      !blob ||
-      blob.size !== variants[id].bytes ||
-      (await sha256(await blob.arrayBuffer())) !== variants[id].sha256
-    ) {
-      await cache.delete(variants[id].url);
+    const key = storageKey(id);
+    const blob = await (await cache.match(key))?.blob();
+    const v = variants[id];
+    let valid = false;
+    if (blob) {
+      if (v.local) {
+        if (
+          blob.size >= LOCAL_MODEL_MIN_BYTES &&
+          blob.size <= LOCAL_MODEL_MAX_BYTES
+        ) {
+          const head = new Uint8Array(
+            await blob.slice(0, Math.min(64, blob.size)).arrayBuffer(),
+          );
+          valid = isValidOnnxHeader(head);
+        }
+      } else {
+        valid =
+          blob.size === v.bytes &&
+          (await sha256(await blob.arrayBuffer())) === v.sha256;
+      }
+    }
+    if (!valid) {
+      await cache.delete(key);
       stored.delete(id);
-      throw Error("已保存的模型文件损坏，请重新下载");
+      throw Error("已保存的模型文件损坏，请重新载入或下载");
     }
     weights[id] = blob;
   }
@@ -190,10 +313,27 @@ async function predict(rgba, model) {
   if (model === "lite")
     return (await submit("u2net", { rgba, model }, [rgba.buffer])).alpha;
   const variant = await resolveWeights(model);
-  const kind = model === "rmbg" ? "rmbg" : "u2net";
+  if (!isHDModel(model)) {
+    const reply = await submit(
+      "u2net",
+      { rgba, model, variant, weights: weights[variant] },
+      [rgba.buffer],
+    );
+    return reply.alpha;
+  }
+  await modelManager.acquire(HD_ENGINE);
+  const spec = models[model];
   const reply = await submit(
-    kind,
-    { rgba, model, variant, weights: weights[variant] },
+    HD_ENGINE,
+    {
+      rgba,
+      model,
+      variant,
+      weights: weights[variant],
+      size: spec.size,
+      norm: spec.norm,
+      applySigmoid: "auto",
+    },
     [rgba.buffer],
   );
   if (reply.device) device = reply.device;

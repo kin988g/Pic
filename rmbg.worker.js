@@ -1,4 +1,5 @@
-import { alphaFrom, backend, detectGPU, tensorData } from "./model-spec.js";
+import { toMask, toPlanarRGB } from "./mask-model.js";
+import { backend, detectGPU, models } from "./model-spec.js";
 import * as ort from "onnxruntime-web/webgpu";
 import runtime from "./node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.jsep.mjs?url";
 import wasm from "./node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.jsep.wasm?url";
@@ -9,55 +10,89 @@ ort.env.wasm.wasmPaths = {
   wasm: new URL(wasm, self.location.href).href,
 };
 
-const size = 1024;
 const gpu = detectGPU();
-// Hold one variant at a time; the fp32 weights alone take 168 MiB.
+// Hold one heavy 1024px session at a time to protect GPU/RAM budgets.
 let current = null;
 
-async function open(variant, weights, device) {
-  if (current?.variant === variant && current.device === device) return current;
-  await current?.session.release();
+async function releaseCurrent() {
+  if (!current) return;
+  const session = current.session;
   current = null;
+  await session.release();
+}
+
+async function open(variant, weights, device) {
+  if (
+    current?.variant === variant &&
+    current.device === device &&
+    current.weights === weights
+  )
+    return current;
+  await releaseCurrent();
   const bytes = new Uint8Array(await weights.arrayBuffer());
   const session = await ort.InferenceSession.create(bytes, {
     executionProviders: [device],
   });
-  return (current = { variant, device, session });
+  return (current = { variant, weights, device, session });
 }
 
-async function run({ session }, rgba) {
-  const input = new ort.Tensor("float32", tensorData(rgba, size, "rmbg"), [
+async function run({ session }, rgba, { size, norm, applySigmoid }) {
+  const input = new ort.Tensor("float32", toPlanarRGB(rgba, size, norm), [
     1,
     3,
     size,
     size,
   ]);
   const [output] = session.outputNames;
-  const result = await session.run({ [session.inputNames[0]]: input }, [
-    output,
-  ]);
-  return alphaFrom(result[output].data);
+  let result = null;
+  try {
+    result = await session.run({ [session.inputNames[0]]: input }, [output]);
+    return toMask(result[output].data, size, { applySigmoid });
+  } finally {
+    input.dispose?.();
+    result?.[output]?.dispose?.();
+  }
 }
 
-let gpuFailed = false;
-async function predict({ rgba, variant, weights }) {
-  if (!gpuFailed && backend(variant, await gpu) === "webgpu") {
+const gpuFailed = new Set();
+
+async function predict({
+  rgba,
+  model = "rmbg",
+  variant,
+  weights,
+  size,
+  norm,
+  applySigmoid = "auto",
+}) {
+  const spec = models[model] || models.rmbg;
+  const opts = {
+    size: Number.isInteger(size) && size > 0 ? size : spec.size,
+    norm: norm || spec.norm || "centered",
+    applySigmoid,
+  };
+  if (!gpuFailed.has(variant) && backend(variant, await gpu) === "webgpu") {
     try {
       const engine = await open(variant, weights, "webgpu");
-      return { alpha: await run(engine, rgba), device: "webgpu" };
+      return { alpha: await run(engine, rgba, opts), device: "webgpu" };
     } catch (e) {
-      gpuFailed = true;
+      gpuFailed.add(variant);
       console.warn("WebGPU 推理失败，改用 CPU", e);
     }
   }
   const engine = await open(variant, weights, "wasm");
-  return { alpha: await run(engine, rgba), device: "wasm" };
+  return { alpha: await run(engine, rgba, opts), device: "wasm" };
 }
 
 let queue = Promise.resolve();
 self.onmessage = ({ data }) => {
   queue = queue.then(async () => {
     try {
+      if (data.type === "release") {
+        await releaseCurrent();
+        self.postMessage({ id: data.id, released: true });
+        return;
+      }
       const { alpha, device } = await predict(data);
       self.postMessage({ id: data.id, alpha, device }, [alpha.buffer]);
     } catch (e) {

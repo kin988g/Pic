@@ -84,3 +84,93 @@ export function applyMask(ctx, original, value) {
   for (const stroke of strokes) paintStroke(ctx, original, stroke, scratch);
   scratch.width = 0;
 }
+
+const IMAGENET_MEAN = [0.485, 0.456, 0.406];
+const IMAGENET_STD = [0.229, 0.224, 0.225];
+
+// Convert RGBA image buffer to NCHW planar float32 RGB tensor.
+// Supports:
+// - "centered": x / 255 - 0.5 (RMBG-1.4, IS-Net)
+// - "imagenet": (x / 255 - mean) / std (BiRefNet)
+// - "imagenet-peak": (x / peak - mean) / std (U²-Net legacy normalization)
+export function toPlanarRGB(rgba, size, norm = "centered") {
+  const pixels = size * size;
+  const rgb = new Float32Array(pixels * 3);
+  if (norm === "centered") {
+    for (let c = 0; c < 3; c++)
+      for (let i = 0; i < pixels; i++)
+        rgb[i + c * pixels] = rgba[i * 4 + c] / 255 - 0.5;
+    return rgb;
+  }
+  if (norm === "imagenet") {
+    for (let c = 0; c < 3; c++) {
+      const mean = IMAGENET_MEAN[c];
+      const sd = IMAGENET_STD[c];
+      for (let i = 0; i < pixels; i++)
+        rgb[i + c * pixels] = (rgba[i * 4 + c] / 255 - mean) / sd;
+    }
+    return rgb;
+  }
+  if (norm === "imagenet-peak") {
+    let peak = 1;
+    for (let i = 0; i < pixels * 4; i += 4)
+      peak = Math.max(peak, rgba[i], rgba[i + 1], rgba[i + 2]);
+    for (let c = 0; c < 3; c++) {
+      const mean = IMAGENET_MEAN[c];
+      const sd = IMAGENET_STD[c];
+      for (let i = 0; i < pixels; i++)
+        rgb[i + c * pixels] = (rgba[i * 4 + c] / peak - mean) / sd;
+    }
+    return rgb;
+  }
+  throw Error("不支持的归一化模式：" + norm);
+}
+
+const sigmoid = (x) => 1 / (1 + Math.exp(-x));
+
+// Convert raw model saliency/logits output into an 8-bit alpha mask.
+// Automatically applies sigmoid when output looks like unbounded logits
+// (crosses negative values and extends beyond (-1, 2)), while preserving
+// exact min-max stretching for [0, 1] probability outputs.
+export function toMask(output, size, opts = {}) {
+  const length =
+    Number.isInteger(size) && size > 0
+      ? Math.min(output.length, size * size)
+      : output.length;
+  if (!length) throw Error("未检测到明确的主体");
+
+  let rawMin = Infinity;
+  let rawMax = -Infinity;
+  for (let i = 0; i < length; i++) {
+    const v = output[i];
+    if (!Number.isFinite(v)) continue;
+    if (v < rawMin) rawMin = v;
+    if (v > rawMax) rawMax = v;
+  }
+  if (!Number.isFinite(rawMin) || !Number.isFinite(rawMax))
+    throw Error("未检测到明确的主体");
+
+  const mode = opts?.applySigmoid ?? "auto";
+  const useSigmoid =
+    mode === true ||
+    (mode !== false && rawMin < 0 && (rawMax > 2 || rawMin < -1));
+
+  const min = useSigmoid ? sigmoid(rawMin) : rawMin;
+  const max = useSigmoid ? sigmoid(rawMax) : rawMax;
+  const span = max - min;
+  if (!(span > 0.001)) throw Error("未检测到明确的主体");
+
+  const alpha = new Uint8ClampedArray(length);
+  if (useSigmoid) {
+    for (let i = 0; i < length; i++) {
+      const v = Number.isFinite(output[i]) ? output[i] : rawMin;
+      alpha[i] = (255 * (sigmoid(v) - min)) / span;
+    }
+  } else {
+    for (let i = 0; i < length; i++) {
+      const v = Number.isFinite(output[i]) ? output[i] : rawMin;
+      alpha[i] = (255 * (v - min)) / span;
+    }
+  }
+  return alpha;
+}

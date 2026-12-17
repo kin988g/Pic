@@ -258,6 +258,7 @@ import {
   addWeights,
   downloadWeights,
   storedWeights,
+  loadedWeights,
   clearWeights,
   modelReady,
   lastDevice,
@@ -294,14 +295,47 @@ const cleanup = setupCleanup(
 );
 const weightControls = ["weightsGet", "weightsClear", "weightsFile"];
 let shownDevice = null;
+function licenseTag(variant) {
+  return variant.commercial ? "[可商用]" : "[仅非商用]";
+}
+function renderSavedModels(saved, ready) {
+  const listEl = $("weightsList");
+  if (!listEl) return;
+  const savedSet = new Set(saved);
+  const ids = [...new Set([...saved, ...ready])].filter((id) => variants[id]);
+  listEl.hidden = !ids.length;
+  listEl.replaceChildren();
+  for (const id of ids) {
+    const v = variants[id];
+    const row = document.createElement("div");
+    row.className = "saved-model-item";
+    const name = document.createElement("span");
+    name.className = "saved-model-name";
+    name.textContent = v.label;
+    const badge = document.createElement("span");
+    badge.className =
+      "license-badge " + (v.commercial ? "commercial" : "noncommercial");
+    badge.textContent =
+      licenseTag(v) + (v.license ? " · " + v.license : "");
+    const meta = document.createElement("em");
+    meta.textContent = savedSet.has(id) ? "已保存" : "仅当前会话";
+    row.append(name, badge, meta);
+    listEl.append(row);
+  }
+}
 async function describeWeights(message = "") {
   const saved = await storedWeights();
+  const ready = loadedWeights();
   shownDevice = lastDevice();
   $("weightsClear").hidden = !saved.length;
+  renderSavedModels(saved, ready);
   $("weightsStatus").textContent = [
     message,
     saved.length
-      ? "已保存 " + saved.map((id) => variants[id].label).join("、")
+      ? "已保存 " +
+        saved
+          .map((id) => variants[id].label + " " + licenseTag(variants[id]))
+          .join("、")
       : "",
     shownDevice
       ? "当前推理：" + (shownDevice === "webgpu" ? "WebGPU" : "CPU，较慢")
@@ -314,8 +348,11 @@ async function loadWeights(task) {
   weightControls.forEach((id) => ($(id).disabled = true));
   try {
     const { id, warning } = await task();
+    const v = variants[id];
     await describeWeights(
-      [variants[id].label + " 校验通过", warning].filter(Boolean).join("，"),
+      [v.label + " " + licenseTag(v) + " 校验通过", warning]
+        .filter(Boolean)
+        .join("，"),
     );
     preview();
   } catch (err) {
@@ -339,7 +376,12 @@ $("weightsGet").onclick = () =>
     }),
   );
 $("weightsClear").onclick = async () => {
-  if (!confirm("删除已下载的 RMBG-1.4？再次使用需重新下载。")) return;
+  if (
+    !confirm(
+      "删除已保存的本地抠图模型（IS-Net / BiRefNet / RMBG-1.4）？再次使用需重新载入或下载。",
+    )
+  )
+    return;
   await clearWeights();
   await describeWeights("已删除");
   preview();
