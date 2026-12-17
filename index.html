@@ -6,10 +6,14 @@
   /><title>Pic Studio · 商品图工作台</title
   ><link rel="stylesheet" href="/style.css" />
   <header>
-    <b><i data-lucide="layers"></i> Pic Studio</b><span>商品图工作台</span
-    ><small id="status">示例项目</small
+    <b><i data-lucide="layers"></i> Pic Studio</b>
+    <div id="projects"></div>
+    <small id="status">示例项目</small
     ><button id="open"><i data-lucide="import"></i>导入素材</button
-    ><button id="gallery"><i data-lucide="layout-grid"></i>批量预览</button
+    ><button id="gallery"><i data-lucide="layout-grid"></i>批量审核</button
+    ><select id="scope" aria-label="导出范围">
+      <option value="valid">待审与通过</option>
+      <option value="approved">仅已通过</option></select
     ><button class="blue" id="save">
       <i data-lucide="download"></i>批量导出
     </button>
@@ -43,7 +47,20 @@
         仅修改当前图片<button id="discard">放弃</button
         ><button class="blue" id="accept">保存单图</button>
       </div>
-      <div id="stage"><canvas></canvas></div>
+      <div class="tools">
+        <button id="undo" title="撤销 Ctrl Z">
+          <i data-lucide="undo-2"></i></button
+        ><button id="redo" title="重做 Ctrl Y">
+          <i data-lucide="redo-2"></i></button
+        ><button id="minus" title="缩小">−</button
+        ><button id="fit" title="适应画布">100%</button
+        ><button id="plus" title="放大">＋</button
+        ><button id="paint">修蒙版</button><button id="trace">流程预览</button
+        ><span id="verdict"></span>
+      </div>
+      <div id="stage" title="滚轮缩放，中键或 Shift + Alt 拖动平移">
+        <canvas></canvas>
+      </div>
       <div id="check" role="status"></div>
       <footer>
         <button id="prev">‹</button>
@@ -91,6 +108,7 @@
               <option value="keep">保留原图 · 填充透明区域</option>
               <option value="solid">替换边缘相连的纯色背景</option>
               <option value="ai">AI 智能抠图 · 本地运行</option>
+              <option value="kit">AI 套装 · 浅色背景多零件</option>
             </select>
             <label id="tol" hidden
               >色差容限<input
@@ -101,6 +119,9 @@
                 value="40"
             /></label>
             <div id="colors"></div>
+            <label
+              ><input type="checkbox" id="trim" />按可见主体居中并缩放</label
+            >
           </article>
           <article id="drag"></article>
         </div>
@@ -108,7 +129,12 @@
           <article id="layers"></article>
           <article>
             <strong>文字图层</strong>
-            <input id="title" placeholder="输入文字或 {商品名称}" />
+            <textarea
+              id="title"
+              rows="2"
+              maxlength="4096"
+              placeholder="输入文字或 {商品名称}"
+            ></textarea>
             <div id="fields"></div>
             <label
               >文字位置<select id="pos">
@@ -148,9 +174,11 @@
             /></label>
           </article>
           <article id="ocr"></article>
+          <button id="scanAll">逐图识别与词典替换</button>
         </div>
         <div id="flow">
           <article id="workflow"></article>
+          <div id="seo"></div>
           <article>
             <strong>导出命名</strong
             ><input id="pattern" value="{SKU}_{序号}" /><label
@@ -170,18 +198,17 @@
     <h2 id="heading"></h2>
     <div id="report"></div>
     <div id="form">
-      <p>第一张工作表首行需包含 SKU、货号或文件夹名称。编号请用文本格式。</p>
+      <p>自动识别前 20 行中的中英文表头。编号建议用文本格式以保留前导零。</p>
       <input type="file" id="excel" accept=".xlsx" />
       <p>
         选择图片目录，按子目录名或文件名前缀匹配，例如 A001/1.jpg 或
         A001_01.jpg。
       </p>
-      <input type="file" id="folder" webkitdirectory multiple /><br /><button
-        id="run"
-        class="blue"
-      >
-        导入并匹配
-      </button>
+      <input type="file" id="folder" webkitdirectory multiple /><label
+        ><input type="checkbox" id="advanced" />检查字段映射及图片匹配</label
+      ><small
+        >项目含原图，自动保存在当前浏览器。可在「项目」中备份与删除。</small
+      ><button id="run" class="blue">导入并匹配</button>
     </div>
   </dialog>
   <script type="module" src="/main.js"></script>

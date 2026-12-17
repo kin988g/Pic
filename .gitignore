@@ -1,3 +1,4 @@
 node_modules/
 dist/
 /public/pic-ocr-assets/
+__pycache__/

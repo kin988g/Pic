@@ -126,12 +126,24 @@ export async function runExport(items, process) {
     running = false,
     packing = false;
   const closed = new Promise((resolve) => (modal.onclose = resolve));
+  let averageMs = 0;
   function update() {
     progress.max = rows.length;
     const finished = rows.filter((r) => r.outputs).length;
     progress.value = finished + failed().length;
     const notices = messages();
     stats.textContent = `${progress.value} / ${rows.length} 张 · 成功 ${finished} · 成图 ${used.size} · 失败 ${failed().length} · 提醒 ${notices.length - failed().length}`;
+    if (
+      running &&
+      !paused &&
+      !cancelled &&
+      averageMs > 0 &&
+      progress.value < rows.length
+    )
+      stats.textContent +=
+        " · 约余 " +
+        Math.ceil((averageMs * (rows.length - progress.value)) / 1000) +
+        " 秒";
     if (hits) stats.textContent += " · 复用 " + hits;
     if (cacheIssue) stats.textContent += " · 缓存不可用，已正常处理";
     log.textContent = notices.join("\n");
@@ -180,6 +192,7 @@ export async function runExport(items, process) {
       if (paused && !cancelled)
         await new Promise((resolve) => (wake = resolve));
       if (cancelled) break;
+      const start = performance.now();
       note.textContent = row.source;
       try {
         let result, key;
@@ -220,6 +233,9 @@ export async function runExport(items, process) {
       } catch (e) {
         row.failure = e?.message || "无法处理图片";
       }
+      averageMs = averageMs
+        ? 0.85 * averageMs + 0.15 * (performance.now() - start)
+        : performance.now() - start;
       if (paused) note.textContent = "点击继续即可处理下一张。";
       update();
     }

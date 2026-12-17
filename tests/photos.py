@@ -32,12 +32,12 @@ def encode(photo):
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
-def mask(page, photo):
-    png = page.evaluate("""async data => {
+def mask(page, photo, multi=False):
+    png = page.evaluate("""async ([data,multi]) => {
         const {cutout} = await import('/cutout.js')
         const file = new File([await (await fetch(data)).blob()], 'test.png', {type:'image/png'})
-        return (await cutout(file)).toDataURL()
-    }""", encode(photo))
+        return (await cutout(file,multi)).toDataURL()
+    }""", [encode(photo),multi])
     alpha = Image.open(io.BytesIO(base64.b64decode(png.split(",")[1]))).getchannel("A")
     assert alpha.size == photo.size
     return alpha.point(lambda i: 255 if i >= 128 else 0, mode="1")
@@ -95,6 +95,9 @@ def run(page):
     assert 0 < count(predicted) < photo.width * photo.height
     print(f"Block foreground IoU {intersection/union:.3f}, recall {intersection/count(reference):.3f}")
 
+    kit=mask(page,photo,True)
+    shared=count(ImageChops.logical_and(kit,reference))
+    print(f"Kit IoU {shared/count(ImageChops.logical_or(kit,reference)):.3f}, recall {shared/count(reference):.3f}")
     whale = mask(page, sample("rubberwhale1.png"))
     print(f"Rubber whale scene foreground fraction {count(whale)/(whale.width*whale.height):.3f}")
     for name, box in [("whale head", (245,115,285,156)), ("lattice", (25,12,65,52)),

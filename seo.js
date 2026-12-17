@@ -18,6 +18,10 @@ export function normalizeSEO(value) {
       ),
     ].slice(0, 4),
     quality: integer(v.quality, 92, 10, 100),
+    minQuality: Math.min(
+      integer(v.quality, 92, 10, 100),
+      integer(v.minQuality, 10, 10, 100),
+    ),
     targetKB: integer(v.targetKB, 0, 0, 50000),
     transparent: v.transparent === true,
     resume: v.resume === true,
@@ -34,6 +38,7 @@ export function setupSEO(container, refresh) {
  <label>额外宽度 px<input data-seo="widths" placeholder="320,640" maxlength="50"></label>
  <small data-hint>保留主图，最多另存 4 个宽度，范围 32–4096 px。</small>
  <label>质量 %<input data-seo="quality" type="number" min="10" max="100"></label>
+ <label>最低质量 %<input data-seo="minQuality" type="number" min="10" max="100"></label>
  <label>目标 KB<input data-seo="targetKB" type="number" min="0" max="50000"></label>
  <small>质量适用于 WebP 和 JPEG。目标填 0 关闭，无法达标时保留图片并提醒。</small>
  <label><input data-seo="transparent" type="checkbox">透明画布（PNG / WebP）</label>
@@ -102,7 +107,7 @@ async function compress(canvas, mime, settings) {
   const max = targetKB * 1024;
   let blob = await encode(canvas, mime, quality);
   if (!max || blob.size <= max || mime === "image/png") return blob;
-  let low = 10,
+  let low = settings.minQuality,
     high = quality - 1;
   let best = null;
   while (low <= high) {
@@ -181,7 +186,7 @@ export async function cacheKey({ d, p, i }) {
   return digest(
     new TextEncoder().encode(
       JSON.stringify([
-        "pic-v1",
+        "pic-v2",
         bytes,
         file.name,
         file.webkitRelativePath,

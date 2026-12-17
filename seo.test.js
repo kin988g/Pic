@@ -68,3 +68,21 @@ test("缓存区分同名不同图片、设置、商品信息", async () => {
   assert.notEqual(await key("abc", { size: 200 }), plain);
   assert.notEqual(await key("abc", {}, "2"), plain);
 });
+test("体积目标不可达时遵守最低质量并发出提醒", async () => {
+  const calls = [];
+  const canvas = {
+    width: 800,
+    height: 800,
+    toBlob(cb, type, q) {
+      calls.push(q);
+      cb(new Blob([new Uint8Array(2048 * q)], { type }));
+    },
+  };
+  const result = await encodeOutput(
+    canvas,
+    { d: { format: "webp", seo: { minQuality: 80, targetKB: 1 } } },
+    "demo",
+  );
+  assert.equal(Math.min(...calls), 0.8);
+  assert.match(result.warnings.join(""), /超过目标/);
+});

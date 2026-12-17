@@ -1,3 +1,4 @@
+import { recognizeOriented } from "./orientation.js";
 async function engine() {
   const { createWorker, PSM } = await import("tesseract.js");
   const path = import.meta.env.BASE_URL + "pic-ocr-assets";
@@ -11,10 +12,12 @@ async function engine() {
   await worker.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT });
   return worker;
 }
-async function recognize(canvas, shared) {
+async function recognize(canvas, shared, oriented = false) {
   const worker = shared || (await engine());
   try {
-    const { data } = await worker.recognize(canvas, {}, { blocks: true });
+    const data = oriented
+      ? await recognizeOriented(worker, canvas)
+      : (await worker.recognize(canvas, {}, { blocks: true })).data;
     const rows = [];
     for (const block of data.blocks || [])
       for (const para of block.paragraphs)
@@ -23,6 +26,7 @@ async function recognize(canvas, shared) {
           if (!line.text.trim() || x1 <= x0 || y1 <= y0) continue;
           rows.push({
             label: line.text.trim(),
+            rotation: line.rotation,
             x: x0 / canvas.width,
             y: y0 / canvas.height,
             w: (x1 - x0) / canvas.width,
@@ -57,7 +61,8 @@ export function drawOCR(ctx, s, settings, expand) {
   if (!Array.isArray(settings)) return;
   for (const row of settings) {
     if (!row.enabled) continue;
-    const pad = Math.max(2, Math.round(s * row.h * 0.1));
+    const sideways = row.rotation === 90 || row.rotation === 270;
+    const pad = Math.max(2, Math.round(s * (sideways ? row.w : row.h) * 0.1));
     const x = Math.max(0, Math.floor(row.x * s) - pad),
       y = Math.max(0, Math.floor(row.y * s) - pad);
     const w = Math.min(s, Math.round((row.x + row.w) * s) + pad) - x,
@@ -70,8 +75,13 @@ export function drawOCR(ctx, s, settings, expand) {
       ctx.fillStyle = row.ink;
       ctx.textBaseline = "middle";
       ctx.textAlign = "center";
-      ctx.font = "600 " + Math.max(1, h * 0.88) + "px sans-serif";
-      ctx.fillText(expand(row.text), x + w / 2, y + h / 2, w);
+      ctx.font =
+        "600 " + Math.max(1, (sideways ? w : h) * 0.88) + "px sans-serif";
+      if (row.rotation) {
+        ctx.translate(x + w / 2, y + h / 2);
+        ctx.rotate((-row.rotation * Math.PI) / 180);
+        ctx.fillText(expand(row.text), 0, 0, sideways ? h : w);
+      } else ctx.fillText(expand(row.text), x + w / 2, y + h / 2, w);
     }
     ctx.restore();
   }
@@ -81,6 +91,10 @@ export function setupOCR(container, getCanvas, refresh) {
   <button type="button">识别当前图片的中英文</button>
   <small>勾选要覆盖的文字行。批量时按相同位置覆盖，适用于版式一致、底色均匀的图片。请先预览。</small>
   <div aria-live="polite" hidden></div><div hidden></div>`;
+  container.insertAdjacentHTML(
+    "beforeend",
+    '<label><input type="checkbox" data-key="orientation">尝试四个方向（较慢）</label>',
+  );
   const [, scan, , status, list] = container.children;
   let rows = [],
     generation = 0;
@@ -123,7 +137,11 @@ export function setupOCR(container, getCanvas, refresh) {
     status.hidden = false;
     status.textContent = "正在本地识别…";
     try {
-      const found = await recognize(await getCanvas());
+      const found = await recognize(
+        await getCanvas(),
+        null,
+        container.querySelector("[data-key=orientation]").checked,
+      );
       if (run !== generation) return;
       if (!found.length) {
         status.textContent = "未识别到文字，已保留原设置。";
@@ -177,6 +195,7 @@ export function normalizeOCR(value) {
             h,
             enabled,
             label,
+            rotation,
             text: replacement,
             ink,
             paper,
@@ -188,6 +207,7 @@ export function normalizeOCR(value) {
             h,
             enabled: enabled === true,
             label: text(label),
+            rotation: [90, 180, 270].includes(rotation) ? rotation : 0,
             text: text(replacement),
             ink: validColor(ink, "#20283a"),
             paper: validColor(paper, "#ffffff"),
@@ -215,14 +235,15 @@ export function scanBatch(items, base, commit) {
   const dialog = document.createElement("dialog");
   dialog.innerHTML = `<h2>逐图识别与替换</h2><p>处理启用原图文字替换的图片，按整行匹配，忽略大小写。每行用 = 分隔，右边留空表示擦除。建议先在同版式图片上试用。</p>
 <textarea rows="5" aria-label="文字词典" placeholder="高品质橡胶=Premium Rubber&#10;MODEL={SKU}"></textarea>
-<label><input type="checkbox" checked>先试当前图片</label>
+<label><input type="checkbox" checked>先试当前图片</label><label><input type="checkbox" data-direction>尝试四个方向（较慢）</label>
 <p role="status"></p><div style="max-height:32vh;overflow:auto"></div>
 <footer><button>关闭</button><button>开始识别</button><button class="blue" disabled>应用勾选项</button></footer>`;
   const [close, run, apply] = dialog.querySelectorAll("button"),
     list = dialog.querySelector("div"),
     status = dialog.querySelector("[role=status]"),
     input = dialog.querySelector("textarea"),
-    single = dialog.querySelector("input");
+    single = dialog.querySelector("input"),
+    direction = dialog.querySelector("[data-direction]");
   let active = false,
     stop = false,
     results = [];
@@ -264,7 +285,12 @@ export function scanBatch(items, base, commit) {
     }
     active = true;
     stop = false;
-    run.disabled = apply.disabled = input.disabled = single.disabled = true;
+    run.disabled =
+      apply.disabled =
+      input.disabled =
+      single.disabled =
+      direction.disabled =
+        true;
     close.textContent = "停止";
     results = [];
     list.replaceChildren();
@@ -282,7 +308,10 @@ export function scanBatch(items, base, commit) {
         let canvas;
         try {
           canvas = await base(item);
-          const rows = dictionaryRows(await recognize(canvas, worker), dict);
+          const rows = dictionaryRows(
+            await recognize(canvas, worker, direction.checked),
+            dict,
+          );
           for (const row of rows) {
             const check = document.createElement("input"),
               label = document.createElement("label");
@@ -325,7 +354,12 @@ export function scanBatch(items, base, commit) {
       status.textContent = "无法加载本地识别引擎";
     } finally {
       active = false;
-      run.disabled = close.disabled = input.disabled = single.disabled = false;
+      run.disabled =
+        close.disabled =
+        input.disabled =
+        single.disabled =
+        direction.disabled =
+          false;
       close.textContent = "关闭";
       apply.disabled = !results.length;
       if (worker) await worker.terminate();
@@ -347,4 +381,5 @@ export function scanBatch(items, base, commit) {
   };
   document.body.append(dialog);
   dialog.showModal();
+  return dialog;
 }

@@ -41,6 +41,7 @@ export function inspect({ p, d, boxes = {}, canvas, expand }) {
     }
   }
   text("文件名", d.pattern);
+  if (d.seo?.manifest) text("ALT", d.seo.alt);
   if (!d.pattern || !expand(d.pattern).trim())
     warnings.add("文件名为空，将自动命名");
   if (enabled("subject")) bounds("商品图片", boxes.subject);
@@ -68,15 +69,24 @@ export function inspect({ p, d, boxes = {}, canvas, expand }) {
     d.ocr?.forEach((row, index) => {
       if (!row.enabled || !row.text) return;
       // OCR masks extend by a small margin and are clipped to the canvas.
-      const pad = Math.max(2, Math.round(width * row.h * 0.1));
+      const sideways = row.rotation === 90 || row.rotation === 270;
+      const pad = Math.max(
+        2,
+        Math.round(width * (sideways ? row.w : row.h) * 0.1),
+      );
       const extent = (at, len) =>
         Math.min(width, Math.round((at + len) * width) + pad) -
         Math.max(0, Math.floor(at * width) - pad);
       text(
         "替换文字 " + (index + 1),
         row.text,
-        "600 " + Math.max(1, extent(row.y, row.h) * 0.88) + "px sans-serif",
-        extent(row.x, row.w),
+        "600 " +
+          Math.max(
+            1,
+            (sideways ? extent(row.x, row.w) : extent(row.y, row.h)) * 0.88,
+          ) +
+          "px sans-serif",
+        sideways ? extent(row.y, row.h) : extent(row.x, row.w),
       );
     });
   return [...warnings];

@@ -56,9 +56,34 @@ export function setupWorkflow(container, refresh) {
     });
   }
 
+  let dragging;
   for (const id of defaults) {
     const row = document.createElement("div");
     row.dataset.step = id;
+    row.draggable = true;
+    row.ondragstart = (e) => {
+      dragging = row;
+      e.dataTransfer.setData("text/plain", id);
+    };
+    row.ondragend = () => {
+      dragging = null;
+    };
+    row.ondragover = (e) => {
+      if (dragging) e.preventDefault();
+    };
+    row.ondrop = (e) => {
+      if (!dragging || dragging === row) return;
+      e.preventDefault();
+      const rect = row.getBoundingClientRect();
+      list.insertBefore(
+        dragging,
+        e.clientY < rect.top + rect.height / 2 ? row : row.nextSibling,
+      );
+      dragging = null;
+      update();
+      refresh();
+    };
+
     row.style.cssText = "display:flex;align-items:center;gap:6px";
     row.innerHTML = `
       <span style="color:#7a8497;font-variant-numeric:tabular-nums"></span>

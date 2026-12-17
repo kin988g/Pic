@@ -1,3 +1,4 @@
+import { demo } from "./demo.js";
 // One bounded JSON manifest followed by the original bytes, in product order.
 // Blob slices avoid inflating every photo into memory or extracting paths.
 const signature = "PICS001:";
@@ -106,7 +107,6 @@ export async function readBackup(blob) {
     .flatMap((p) => p.files)
     .filter((file) => file.type === "image/svg+xml");
   if (svg.length) {
-    const { demo } = await import("./demo.js");
     const allowed = new Set(
       await Promise.all(demo.flatMap((p) => p.files.map((f) => f.text()))),
     );
@@ -114,4 +114,29 @@ export async function readBackup(blob) {
       if (file.size > 65536 || !allowed.has(await file.text())) invalid();
   }
   return { name: doc.name, snapshot: { state: doc.state, products } };
+}
+
+// Files picked from disk may retain their backing path even after IDB storage.
+// Copy bytes before saving so moving a source directory cannot break recovery.
+export async function detachFiles(products, progress = () => {}) {
+  const jobs = products.flatMap((p) =>
+    p.files.map((file, i) => ({ p, file, i })),
+  );
+  let index = 0,
+    done = 0;
+  async function copy() {
+    while (index < jobs.length) {
+      const { p, file, i } = jobs[index++];
+      const bytes = await file.arrayBuffer();
+      p.files[i] = withPath(
+        new File([bytes], file.name, {
+          type: file.type,
+          lastModified: file.lastModified,
+        }),
+        file.webkitRelativePath,
+      );
+      progress(++done, jobs.length);
+    }
+  }
+  await Promise.all(Array.from({ length: 4 }, copy));
 }

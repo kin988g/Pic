@@ -1,3 +1,6 @@
+import { showSteps } from "./steps.js";
+import { alphaBounds } from "./frame.js";
+import { detachFiles } from "./project-file.js";
 import read from "read-excel-file";
 import { setupWorkflow, normalizeWorkflow } from "./workflow";
 import { setupLayers, normalizeLayers, drawLayers } from "./layers";
@@ -16,9 +19,20 @@ import {
   SlidersHorizontal,
 } from "lucide";
 import { demo } from "./demo";
-import { match } from "./match";
+import { importProducts } from "./importer";
+import { setupProjects } from "./projects";
+import { setupSEO, normalizeSEO, encodeOutput } from "./seo";
+import { editMask, normalizeMask, applyMask } from "./mask";
+import { scanBatch } from "./ocr";
+import { drawTitle } from "./layers";
+import { parsePresets } from "./presets";
+import { Undo2, Redo2 } from "lucide";
+import { setupViewport, setupHistory } from "./viewport";
+
 createIcons({
   icons: {
+    Undo2,
+    Redo2,
     LayoutGrid,
     Pencil,
     Layers,
@@ -197,16 +211,21 @@ const ocr = setupOCR(
 );
 const workflow = setupWorkflow($("workflow"), preview);
 const layers = setupLayers($("layers"), preview);
+const seo = setupSEO($("seo"), preview);
+let mask = [];
 function capture() {
   return {
     ...Object.fromEntries(keys.map((k) => [k, val(k)])),
     bg,
     cover: $("cover").checked,
+    trim: $("trim").checked,
     logoData,
     offset: drag.get(),
     ocr: ocr.get(),
     workflow: workflow.get(),
     layers: layers.get(),
+    seo: seo.get(),
+    mask: structuredClone(mask),
   };
 }
 function normalize(data) {
@@ -244,9 +263,12 @@ function normalize(data) {
     bg: data.bg,
     logoData: data.logoData || "",
     cover: data.cover === true,
+    trim: data.trim === true,
     ocr: normalizeOCR(data.ocr),
     workflow: normalizeWorkflow(data.workflow),
     layers: normalizeLayers(data.layers),
+    seo: normalizeSEO(data.seo),
+    mask: normalizeMask(data.mask),
   };
 }
 function updateLogo(data) {
@@ -282,11 +304,14 @@ function populate(value) {
   for (const k of keys) $(k).value = data[k];
   bg = data.bg;
   $("cover").checked = data.cover;
+  $("trim").checked = data.trim;
   updateLogo(data.logoData);
   drag.set(data.offset);
   ocr.set(data.ocr);
   workflow.set(data.workflow);
   layers.set(data.layers);
+  seo.set(data.seo);
+  mask = data.mask;
   colors();
 }
 function apply(value) {
@@ -294,23 +319,30 @@ function apply(value) {
   $("edit").checked = true;
   preview();
 }
-let routes;
+let routes, projects;
 const getPresets = setupPresets(
   $("presets"),
   capture,
   apply,
   () => {
     routes?.update();
+    invalidateRoutes();
     $("edit").checked = false;
     preview();
   },
   normalize,
 );
-routes = setupRules($("routes"), getPresets, preview);
+routes = setupRules($("routes"), getPresets, () => {
+  invalidateRoutes();
+  preview();
+});
+function isAI(d) {
+  return d.mode === "ai" || d.mode === "kit";
+}
 async function render(p, i, d, { raw = false, base = false, boxes = {} } = {}) {
   const img =
-    !raw && (base || d.workflow.includes("subject")) && d.mode === "ai"
-      ? await cutout(p.files[i])
+    !raw && (base || d.workflow.includes("subject")) && isAI(d)
+      ? await cutout(p.files[i], d.mode === "kit")
       : await load(p.files[i]);
   const s = +d.size;
   const c = document.createElement("canvas");
@@ -325,21 +357,46 @@ async function render(p, i, d, { raw = false, base = false, boxes = {} } = {}) {
     return c;
   }
   ctx.fillStyle = d.bg;
-  ctx.fillRect(0, 0, s, s);
+  if (!d.seo.transparent || d.format === "jpeg") ctx.fillRect(0, 0, s, s);
   function place(layer, x, y, w, h) {
     const [dx, dy] = d.offset[layer];
     return (boxes[layer] = [x + dx * s, y + dy * s, w, h]);
   }
+  const source = d.mask.length && isAI(d) ? await load(p.files[i]) : img;
   function subject() {
-    const rect = place("subject", (s - w) / 2, (s - h) / 2, w, h);
-    if (d.mode === "solid") {
-      const temp = document.createElement("canvas");
-      temp.width = w;
-      temp.height = h;
+    if (d.trim) {
+      const ratio = Math.min(1, 2000 / Math.max(img.width, img.height));
+      const temp = surface(
+        img,
+        Math.max(1, Math.round(img.width * ratio)),
+        Math.max(1, Math.round(img.height * ratio)),
+        d,
+      );
       const t = temp.getContext("2d");
-      t.drawImage(img, 0, 0, w, h);
-      removeBackground(t, w, h, d.diff);
+      if (d.mask.length) applyMask(t, source, d.mask);
+      const crop = alphaBounds(
+        t.getImageData(0, 0, temp.width, temp.height).data,
+        temp.width,
+        temp.height,
+      );
+      const zoom = (s * d.scale) / 100 / Math.max(crop[2], crop[3]),
+        width = crop[2] * zoom,
+        height = crop[3] * zoom;
+      ctx.drawImage(
+        temp,
+        ...crop,
+        ...place("subject", (s - width) / 2, (s - height) / 2, width, height),
+      );
+      temp.width = 0;
+      return;
+    }
+    const rect = place("subject", (s - w) / 2, (s - h) / 2, w, h);
+    if (d.mask.length || d.mode === "solid") {
+      const temp = surface(img, w, h, d);
+      if (d.mask.length)
+        applyMask(temp.getContext("2d"), isAI(d) ? source : img, d.mask);
       ctx.drawImage(temp, ...rect);
+      temp.width = 0;
     } else ctx.drawImage(img, ...rect);
   }
   if (base) {
@@ -354,18 +411,7 @@ async function render(p, i, d, { raw = false, base = false, boxes = {} } = {}) {
       ctx.restore();
     },
     text() {
-      const y = { 底部: 0.88, 顶部: 0.12, 居中: 0.5 }[d.pos] * s;
-      const f = (s * d.font) / 100;
-      const text = expand(d.title, p, i);
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.font = "bold " + f + "px sans-serif";
-      const tw = Math.min(ctx.measureText(text).width, s * 0.94);
-      const [tx, ty] = place("text", (s - tw) / 2, y - f * 0.65, tw, f * 1.3);
-      if (!text) delete boxes.text;
-      if (d.cover) ctx.fillRect(0, ty - 0.15 * f, s, f * 1.6);
-      ctx.fillStyle = d.ink;
-      ctx.fillText(text, tx + tw / 2, ty + f * 0.65, s * 0.94);
+      drawTitle(ctx, s, d, expand(d.title, p, i), place);
     },
     async logo() {
       if (d.logoData) {
@@ -467,6 +513,7 @@ function lockSingle(active) {
 }
 function begin({ p, i, d }) {
   draft = structuredClone(capture());
+  history.reset();
   current = p;
   idx = i;
   original = false;
@@ -479,7 +526,11 @@ function begin({ p, i, d }) {
 }
 function finish(save) {
   if (!draft) return;
-  if (save) overrides.set(current.files[idx], structuredClone(capture()));
+  if (save) {
+    overrides.set(current.files[idx], structuredClone(capture()));
+    invalidate(current.files[idx]);
+  }
+  history.reset();
   populate(draft);
   draft = null;
   original = false;
@@ -493,6 +544,7 @@ $("single").onclick = () =>
   begin({ p: current, i: idx, d: lookup(current, idx)?.settings || capture() });
 $("restore").onclick = () => {
   overrides.delete(current.files[idx]);
+  invalidate(current.files[idx]);
   preview();
 };
 let stripProduct,
@@ -524,7 +576,188 @@ function strip() {
     buttons[idx].offsetLeft - $("strip").clientWidth / 2 + 25;
 }
 
+const statuses = new Map();
+const reviewLabels = {
+  pending: "待审核",
+  approved: "已通过",
+  rejected: "已驳回",
+  excluded: "已排除",
+};
+function invalidate(file) {
+  if (statuses.get(file) !== "excluded") statuses.delete(file);
+}
+function invalidateRoutes() {
+  for (const file of statuses.keys())
+    if (!overrides.has(file)) invalidate(file);
+}
+function invalidateDefaults() {
+  if (!statuses.size) return;
+  for (const p of products)
+    p.files.forEach((file, i) => {
+      if (statuses.has(file) && !lookup(p, i)) invalidate(file);
+    });
+}
+let saveFrame;
+function scheduleSave() {
+  cancelAnimationFrame(saveFrame);
+  saveFrame = requestAnimationFrame(() => projects.changed());
+}
+function session() {
+  const settings = [],
+    ids = new Map(),
+    changes = [];
+  for (const [j, p] of products.entries())
+    p.files.forEach((file, i) => {
+      const override = overrides.get(file),
+        status = statuses.get(file);
+      if (!override && !status) return;
+      if (override && !ids.has(override))
+        ids.set(override, settings.push(override) - 1);
+      changes.push([j, i, ids.get(override) ?? -1, status || "pending"]);
+    });
+  return {
+    products,
+    state: {
+      defaults: draft || capture(),
+      settings,
+      changes,
+      errors,
+      presets: getPresets(),
+      rules: routes.get(),
+      scope: val("scope"),
+    },
+  };
+}
+function restoreSession({ products: rows, state }) {
+  const defaults = normalize(state.defaults),
+    settings = state.settings.map(normalize);
+  const presets = parsePresets(
+    JSON.stringify({ version: 1, presets: state.presets }),
+    normalize,
+  );
+  if (
+    !Array.isArray(state.rules) ||
+    !Array.isArray(state.errors) ||
+    !rows.length
+  )
+    throw Error("项目配置不完整");
+  const edits = state.changes.map(([j, i, id, status]) => {
+    const file = rows[j]?.files[i];
+    if (
+      !file ||
+      !Object.hasOwn(reviewLabels, status) ||
+      !(id === -1 || settings[id])
+    )
+      throw Error("无效的单图记录");
+    return { file, status, value: settings[id] };
+  });
+  overrides.clear();
+  statuses.clear();
+  for (const { file, status, value } of edits) {
+    if (value) overrides.set(file, value);
+    if (status !== "pending") statuses.set(file, status);
+  }
+  products = rows;
+  current = products[0];
+  idx = 0;
+  errors = state.errors.map(String);
+  $("search").value = "";
+  $("edit").checked = false;
+  original = false;
+  $("compare").textContent = "查看原图";
+  $("scope").value = state.scope === "approved" ? "approved" : "valid";
+  $("status").textContent =
+    rows.reduce((n, p) => n + p.files.length, 0) + " 张已恢复";
+  getPresets.set(presets);
+  routes.set(state.rules);
+  history.reset();
+  populate(defaults);
+  list();
+  fields();
+  preview();
+}
+const viewport = setupViewport($("stage"));
+const history = setupHistory(capture, populate, () => {
+  if (!draft) invalidateDefaults();
+  preview();
+});
+projects = setupProjects($("projects"), session, restoreSession);
+$("scope").onchange = () => projects.changed();
+function surface(img, w, h, d) {
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  const t = c.getContext("2d");
+  t.drawImage(img, 0, 0, w, h);
+  if (d.mode === "solid") removeBackground(t, w, h, d.diff);
+  return c;
+}
+$("trace").onclick = () => {
+  const preset = draft ? null : lookup(current, idx);
+  showSteps(
+    {
+      p: current,
+      i: idx,
+      d: preset?.settings || capture(),
+      name: draft ? "单图编辑" : preset?.name || "默认方案",
+    },
+    render,
+  );
+};
+$("paint").onclick = async () => {
+  if (!draft) $("single").click();
+  const target = draft,
+    file = current.files[idx],
+    d = capture();
+  $("paint").disabled = true;
+  try {
+    const img = await load(file),
+      result = isAI(d) ? await cutout(file, d.mode === "kit") : img;
+    if (draft !== target) return;
+    const k = Math.min(1, 2000 / Math.max(img.width, img.height)),
+      w = Math.max(1, Math.round(k * img.width)),
+      h = Math.max(1, Math.round(k * img.height));
+    const strokes = await editMask(
+      surface(img, w, h, { mode: "keep" }),
+      surface(result, w, h, d),
+      mask,
+    );
+    if (strokes && target === draft) {
+      mask = strokes;
+      preview();
+    }
+  } catch (e) {
+    show("蒙版编辑失败", e.message);
+  } finally {
+    $("paint").disabled = false;
+  }
+};
+$("scanAll").onclick = () => {
+  const items = batch();
+  const n = items.findIndex((x) => x.p === current && x.i === idx);
+  items.unshift(...items.splice(n, 1));
+  const scan = scanBatch(
+    items,
+    ({ p, i, d }) => render(p, i, d, { base: true }),
+    ({ p, i, d }, rows) => {
+      const file = p.files[i];
+      overrides.set(file, { ...d, ocr: rows });
+      invalidate(file);
+      $("edit").checked = false;
+      scheduleSave();
+    },
+  );
+  scan.addEventListener("close", () => preview());
+};
+
 async function preview() {
+  const changed = history.record();
+  if (changed && !draft) invalidateDefaults();
+  projects?.changed();
+  $("verdict").textContent =
+    reviewLabels[statuses.get(current.files[idx]) || "pending"];
+  $("scanAll").hidden = !!draft;
+
   const v = ++version;
   $("tol").hidden = val("mode") !== "solid";
   $("file").textContent = current.files[idx].name;
@@ -547,11 +780,13 @@ async function preview() {
           : "默认方案";
     const boxes = {},
       d = routed ? normalize(preset.settings) : capture();
-    $("busy").hidden =
-      d.mode !== "ai" || original || !d.workflow.includes("subject");
+    $("busy").hidden = !isAI(d) || original || !d.workflow.includes("subject");
     const c = await render(current, idx, d, { raw: original, boxes });
     if (v !== version) return;
     $("stage").replaceChildren(c);
+    viewport.bind(c);
+    c.classList.toggle("transparent", d.seo.transparent && d.format !== "jpeg");
+
     drag.bind(c, routed ? {} : boxes);
     if (!routed && !original) layers.bind(c, boxes);
     const warnings = original ? [] : check(current, idx, d, boxes, c);
@@ -579,7 +814,8 @@ async function preview() {
 }
 $("edit").onchange = preview;
 $("rules").oninput = (e) => {
-  if (keys.includes(e.target.id) || e.target.id === "cover") preview();
+  if (keys.includes(e.target.id) || ["cover", "trim"].includes(e.target.id))
+    preview();
 };
 $("search").oninput = list;
 $("compare").onclick = () => {
@@ -605,13 +841,22 @@ function show(title, text = "", form = false) {
 $("open").onclick = () => show("导入素材", "", true);
 $("issues").onclick = () => show("导入异常", errors.join("\n"));
 $("run").onclick = async () => {
+  const run = $("run");
+  $("excel").disabled = $("folder").disabled = $("advanced").disabled = true;
+  run.disabled = true;
+
   try {
     if (!$("excel").files.length || !$("folder").files.length)
       throw Error("请选择 Excel 和图片目录");
-    const result = match(
-      await read($("excel").files[0]),
+    const sheet = $("excel").files[0];
+    const rows = await read(sheet);
+    if (!dialog.open) return;
+    const result = await importProducts(
+      rows,
       Array.from($("folder").files),
+      $("advanced").checked,
     );
+    if (!result || !dialog.open) return;
     if (!result.products.length)
       throw Error("没有可用匹配\n" + result.errors.join("\n"));
     $("edit").checked = false;
@@ -620,7 +865,16 @@ $("run").onclick = async () => {
       !confirm("导入新素材会清除本批次的单图设置，继续吗？")
     )
       return;
+    await detachFiles(result.products, (n, total) => {
+      if (!dialog.open) throw Error("已取消");
+      if (n % 20 === 0) run.textContent = "复制图片 " + n + "/" + total;
+    });
+    original = false;
+    $("compare").textContent = "查看原图";
     overrides.clear();
+    statuses.clear();
+    history.reset();
+    $("scope").value = "valid";
     products = result.products;
     errors = result.errors;
     current = products[0];
@@ -628,27 +882,71 @@ $("run").onclick = async () => {
     $("search").value = "";
     $("status").textContent =
       products.reduce((n, p) => n + p.files.length, 0) + " 张已匹配";
+    projects.newProject(sheet.name.replace(/\.xlsx$/i, ""));
     dialog.close();
     list();
     fields();
     preview();
   } catch (e) {
     $("report").textContent = e.message;
+  } finally {
+    $("excel").disabled = $("folder").disabled = $("advanced").disabled = false;
+    run.disabled = false;
+    run.textContent = "导入并匹配";
   }
 };
 
-$("gallery").onclick = () =>
-  openGallery({ items: batch(), render: processImage, edit: begin, errors });
+$("gallery").onclick = () => {
+  const gallery = openGallery({
+    items: batch(),
+    render: processImage,
+    edit: begin,
+    errors,
+    getStatus: ({ p, i }) => statuses.get(p.files[i]) || "pending",
+    setStatus: ({ p, i }, status) => {
+      if (status === "pending") statuses.delete(p.files[i]);
+      else statuses.set(p.files[i], status);
+      scheduleSave();
+    },
+    presetNames: getPresets().map((p) => p.name),
+    applyPreset: (items, name) => {
+      const preset = getPresets().find((p) => p.name === name);
+      if (!preset) return;
+      const d = normalize(preset.settings);
+      for (const item of items) {
+        overrides.set(item.p.files[item.i], d);
+        item.d = d;
+        item.name = name;
+      }
+      scheduleSave();
+    },
+  });
+  gallery.addEventListener("close", () => preview());
+};
 $("save").onclick = async () => {
   try {
-    const { count, cancelled } = await runExport(batch(), async (item) => {
-      const { canvas, warnings } = await processImage(item);
-      const blob = await new Promise((resolve) =>
-        canvas.toBlob(resolve, "image/" + item.d.format, 0.92),
+    const items = batch().filter(({ p, i }) => {
+      const status = statuses.get(p.files[i]);
+      return val("scope") === "approved"
+        ? status === "approved"
+        : !status || status === "approved";
+    });
+    if (!items.length)
+      return show(
+        "没有符合导出范围的图片",
+        "请先在批量审核中通过图片，或调整导出范围。",
       );
-      canvas.width = 0;
-      if (!blob) throw Error("图片编码失败");
-      return { blob, base: baseName(item.p, item.i, item.d), warnings };
+    const { count, cancelled } = await runExport(items, async (item) => {
+      const { canvas, warnings } = await processImage(item);
+      try {
+        const { p, i, d } = item;
+        const out = await encodeOutput(canvas, item, baseName(p, i, d), (str) =>
+          expand(str, p, i),
+        );
+        return { ...out, warnings: [...warnings, ...out.warnings] };
+      } finally {
+        canvas.width = 0;
+      }
     });
     $("status").textContent = cancelled
       ? "导出已取消"

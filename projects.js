@@ -1,5 +1,10 @@
 import "./projects.css";
-import { projectBackup, readBackup, withPath } from "./project-file.js";
+import {
+  detachFiles,
+  projectBackup,
+  readBackup,
+  withPath,
+} from "./project-file.js";
 
 function openDatabase() {
   return new Promise((resolve, reject) => {
@@ -285,6 +290,7 @@ export function setupProjects(container, capture, restore) {
       file.value = "";
       if (!input) return;
       const { name: title, snapshot } = await readBackup(input);
+      await detachFiles(snapshot.products);
       const project = makeProject(title),
         before = capture();
       apply(snapshot);

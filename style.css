@@ -454,3 +454,131 @@ main footer {
     min-height: 480px;
   }
 }
+.tools {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  margin: 0 0 9px;
+  font-size: 12px;
+}
+.tools button {
+  height: 29px;
+  padding: 4px 9px;
+}
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+#verdict {
+  font-size: 12px;
+  color: #5d6c85;
+  padding-left: 6px;
+}
+#scope {
+  font-size: 12px;
+  padding: 9px;
+}
+header {
+  gap: 10px;
+}
+#stage canvas.transparent {
+  background: repeating-conic-gradient(#eee 0 25%, white 0 50%) 0/18px 18px;
+}
+#form label {
+  margin: 14px 0;
+}
+#form small {
+  display: block;
+  line-height: 1.6;
+}
+textarea {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px;
+  font: inherit;
+  width: 100%;
+}
+#seo input[type="number"] {
+  width: 100px;
+}
+#seo label {
+  justify-content: flex-start;
+}
+#scanAll {
+  margin-bottom: 15px;
+}
+@media (max-width: 1100px) {
+  header {
+    padding: 8px;
+    gap: 6px;
+  }
+  header button {
+    padding: 8px;
+    font-size: 13px;
+  }
+  header b {
+    padding-right: 5px;
+    font-size: 17px;
+  }
+}
+@media (max-width: 900px) {
+  header {
+    flex-wrap: wrap;
+  }
+  .tools {
+    flex-wrap: wrap;
+  }
+  #scope {
+    max-width: 120px;
+  }
+}
+#workflow [data-step] {
+  cursor: grab;
+  background: #f5f7fb;
+  padding: 7px;
+  border-radius: 8px;
+}
+#workflow [data-step] span::before {
+  content: "⠿ ";
+  color: #778299;
+}
+.step-preview {
+  width: min(940px, 96vw);
+}
+.step-preview form {
+  float: right;
+}
+.step-preview h2 {
+  margin-top: 0;
+}
+.step-preview p {
+  color: #69758a;
+  overflow-wrap: anywhere;
+}
+.step-preview > div {
+  display: grid;
+  gap: 18px;
+  grid-template-columns: repeat(auto-fit, minmax(min(225px, 100%), 1fr));
+}
+.step-preview figure {
+  margin: 0;
+}
+.step-preview img {
+  width: 100%;
+  height: auto;
+  border: 1px solid var(--line);
+  background: repeating-conic-gradient(#eee 0 25%, white 0 50%) 0/16px 16px;
+}
+.step-preview figcaption {
+  margin-top: 6px;
+  font-size: 13px;
+}
+#rules #workflow button {
+  white-space: normal;
+}
+@media (max-width: 1110px) {
+  .tools {
+    flex-wrap: wrap;
+  }
+}

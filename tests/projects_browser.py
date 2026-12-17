@@ -1,8 +1,11 @@
-# Run with Vite listening on port 5239. This test only exercises the isolated module.
+"""Serve the project module from the Vite dev server under an isolated fixture."""
+import os, shutil
 from playwright.sync_api import sync_playwright
 with sync_playwright() as pw:
- b=pw.chromium.launch(executable_path='/usr/bin/chromium',args=['--no-sandbox'])
- p=b.new_page(); p.set_default_timeout(3000); p.on('pageerror',lambda e:print(e));p.goto('http://localhost:5239/projects.js')
+ b=pw.chromium.launch(executable_path=shutil.which('chromium'))
+ p=b.new_page(); p.set_default_timeout(10000)
+ p.route("**/fixture.html", lambda route: route.fulfill(content_type="text/html",body="<body></body>"))
+ p.goto(os.getenv("PIC_DEV_URL","http://localhost:5173")+"/fixture.html")
  def start():
   p.evaluate("""async()=>{document.body.innerHTML='<div></div>';const {setupProjects}=await import('/projects.js'); window.data={products:[{data:{SKU:'abc'},files:[new File(['foo'],'test.png',{type:'image/png'})]}],state:{n:1}};window.api=setupProjects(document.querySelector('div'),()=>data,v=>window.data=v);api.changed()}""")
  start()
