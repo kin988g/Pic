@@ -102,6 +102,20 @@
         </details>
         <article id="routes"></article>
       </div>
+      <details id="models" hidden>
+        <summary>本地抠图模型</summary>
+        <small
+          >可选 rembg v0.0.0 的 u2net.onnx（168
+          MiB）。仅当前页面有效，商用前请核对授权。</small
+        >
+        <input
+          type="file"
+          id="weightsFile"
+          accept=".onnx"
+          aria-label="加载完整版模型"
+        />
+        <p id="weightsStatus" role="status"></p>
+      </details>
       <div id="defaults">
         <div id="basic">
           <article>
@@ -129,6 +143,10 @@
               <option value="ai">AI 智能抠图 · 本地运行</option>
               <option value="kit">AI 套装 · 浅色背景多零件</option>
             </select>
+            <label id="modelOption" hidden
+              ><input type="checkbox" id="full" />使用完整版
+              U²-Net（较慢）</label
+            >
             <label id="edgeOption" hidden>
               <input type="checkbox" id="hd" />按原图精修边缘（较慢）
             </label>
@@ -146,6 +164,7 @@
             >
           </article>
           <article id="enhance"></article>
+          <article id="shadow"></article>
           <article id="drag"></article>
         </div>
         <div id="content">

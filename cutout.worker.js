@@ -12,13 +12,16 @@ ort.env.wasm.wasmPaths = {
 
 const size = 320,
   pixels = size * size;
-let model;
+const models = {};
 
-async function predict(rgba) {
-  model ??= await ort.InferenceSession.create(
-    new URL(weights, self.location.href).href,
+async function predict(rgba, weightsFile) {
+  const key = weightsFile ? "full" : "lite";
+  const model = (models[key] ??= await ort.InferenceSession.create(
+    weightsFile
+      ? new Uint8Array(await weightsFile.arrayBuffer())
+      : new URL(weights, self.location.href).href,
     { executionProviders: ["wasm"] },
-  );
+  ));
   const rgb = new Float32Array(pixels * 3);
   let peak = 1;
   for (let i = 0; i < rgba.length; i += 4)
@@ -52,7 +55,9 @@ self.onmessage = ({ data }) => {
   const { id, rgba } = data;
   queue = queue.then(async () => {
     try {
-      const alpha = data.matte ? refineEdges(data) : await predict(rgba);
+      const alpha = data.matte
+        ? refineEdges(data)
+        : await predict(rgba, data.weightsFile);
       self.postMessage({ id, alpha }, [alpha.buffer]);
     } catch (e) {
       self.postMessage({ id, error: e.message });

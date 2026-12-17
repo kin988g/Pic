@@ -1,8 +1,26 @@
 let worker;
 let counter = 0;
 const pending = new Map();
-const masks = new WeakMap();
-const kits = new WeakMap();
+const caches = [false, true].map(() => ({
+  masks: new WeakMap(),
+  kits: new WeakMap(),
+}));
+let fullWeights;
+export async function setFullModel(file) {
+  const invalid = "请选择 rembg v0.0.0 原版 u2net.onnx，文件大小或校验值不匹配";
+  if (file?.size !== 175997641) throw Error(invalid);
+  if (!crypto.subtle) throw Error("请使用 HTTPS 或 localhost 校验模型");
+  const bytes = await file.arrayBuffer();
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  const hash = Array.from(new Uint8Array(digest), (x) =>
+    x.toString(16).padStart(2, "0"),
+  ).join("");
+  if (
+    hash !== "8d10d2f3bb75ae3b6d527c77944fc5e7dcd94b29809d47a739a7a728a912b491"
+  )
+    throw Error(invalid);
+  fullWeights = new Blob([bytes]);
+}
 
 function submit(payload, transfers) {
   if (!worker) {
@@ -30,8 +48,10 @@ function submit(payload, transfers) {
   });
 }
 
-function predict(rgba) {
-  return submit({ rgba }, [rgba.buffer]);
+function predict(rgba, full) {
+  return submit({ rgba, weightsFile: full ? fullWeights : undefined }, [
+    rgba.buffer,
+  ]);
 }
 
 // Process tiles with overlapping read margins, keeping the source image
@@ -99,7 +119,7 @@ function backdrop(rgba, size) {
     ? median
     : null;
 }
-async function enrich(primary, rgba, size) {
+async function enrich(primary, rgba, size, full) {
   const gray = backdrop(rgba, size);
   if (gray === null) return primary;
   const extra = new Uint8ClampedArray(rgba.length);
@@ -122,7 +142,7 @@ async function enrich(primary, rgba, size) {
   }
   if (pixels < primary.length * 0.002 || pixels > primary.length * 0.45)
     return primary;
-  const residual = await predict(extra);
+  const residual = await predict(extra, full);
   const combined = primary.slice();
   for (let i = 0; i < primary.length; i++)
     combined[i] = Math.max(primary[i], weights[i] * residual[i]);
@@ -139,7 +159,16 @@ async function decode(file) {
   }
   return img;
 }
-export async function cutout(file, multi = false, hd = false, decoded) {
+export async function cutout(
+  file,
+  multi = false,
+  hd = false,
+  decoded,
+  full = false,
+) {
+  if (full && !fullWeights)
+    throw Error("请先在批量处理设置中加载完整版 u2net.onnx");
+  const { masks, kits } = caches[full ? 1 : 0];
   const img = decoded ?? (await decode(file));
   const size = 320,
     mask = document.createElement("canvas");
@@ -153,7 +182,7 @@ export async function cutout(file, multi = false, hd = false, decoded) {
     if (!masks.has(file))
       masks.set(
         file,
-        predict(multi ? rgba.slice() : rgba).catch((e) => {
+        predict(multi ? rgba.slice() : rgba, full).catch((e) => {
           masks.delete(file);
           throw e;
         }),
@@ -163,7 +192,7 @@ export async function cutout(file, multi = false, hd = false, decoded) {
         file,
         masks
           .get(file)
-          .then((primary) => enrich(primary, rgba, size))
+          .then((primary) => enrich(primary, rgba, size, full))
           .catch((e) => {
             kits.delete(file);
             throw e;

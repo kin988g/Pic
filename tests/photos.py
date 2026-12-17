@@ -32,12 +32,12 @@ def encode(photo):
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
-def mask(page, photo, multi=False, hd=False):
-    png = page.evaluate("""async ([data,multi,hd]) => {
+def mask(page, photo, multi=False, hd=False, full=False):
+    png = page.evaluate("""async ([data,multi,hd,full]) => {
         const {cutout} = await import('/cutout.js')
         const file = new File([await (await fetch(data)).blob()], 'test.png', {type:'image/png'})
-        return (await cutout(file,multi,hd)).toDataURL()
-    }""", [encode(photo),multi,hd])
+        return (await cutout(file,multi,hd,undefined,full)).toDataURL()
+    }""", [encode(photo),multi,hd,full])
     alpha = Image.open(io.BytesIO(base64.b64decode(png.split(",")[1]))).getchannel("A")
     assert alpha.size == photo.size
     return alpha.point(lambda i: 255 if i >= 128 else 0, mode="1")

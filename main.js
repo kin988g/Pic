@@ -1,3 +1,4 @@
+import { setupShadow, normalizeShadow, drawShadow } from "./shadow";
 import {
   setupEnhance,
   activeEnhance,
@@ -202,7 +203,7 @@ import { setupDrag } from "./drag";
 import { setupOCR, drawOCR, normalizeOCR } from "./ocr";
 import { setupRules } from "./rules";
 import { setupPresets } from "./presets";
-import { cutout } from "./cutout";
+import { cutout, setFullModel } from "./cutout";
 
 const keys =
   "size scale mode diff title pos ink font width corner pattern format".split(
@@ -219,7 +220,28 @@ const ocr = setupOCR(
 const workflow = setupWorkflow($("workflow"), preview);
 const layers = setupLayers($("layers"), preview);
 const seo = setupSEO($("seo"), preview);
-const tone = setupEnhance($("enhance"), preview);
+const tone = setupEnhance($("enhance"), preview, () =>
+  load(current.files[idx]),
+);
+const shadow = setupShadow($("shadow"), preview);
+let loadedFull = false;
+$("weightsFile").onchange = async (e) => {
+  const input = e.target;
+  if (!input.files.length) return;
+  input.disabled = true;
+  $("weightsStatus").textContent = "正在校验模型…";
+  try {
+    await setFullModel(input.files[0]);
+    loadedFull = true;
+    $("weightsStatus").textContent = "完整版校验通过，可在背景设置中启用。";
+    preview();
+  } catch (err) {
+    $("weightsStatus").textContent = err.message;
+  } finally {
+    input.value = "";
+    input.disabled = false;
+  }
+};
 let mask = [];
 function capture() {
   return {
@@ -228,6 +250,8 @@ function capture() {
     cover: $("cover").checked,
     trim: $("trim").checked,
     hd: $("hd").checked,
+    full: $("full").checked,
+    shadow: shadow.get(),
     enhance: tone.get(),
     logoData,
     offset: drag.get(),
@@ -275,6 +299,8 @@ function normalize(data) {
     cover: data.cover === true,
     trim: data.trim === true,
     hd: data.hd === true,
+    full: data.full === true,
+    shadow: normalizeShadow(data.shadow),
     enhance: normalizeEnhance(data.enhance),
     ocr: normalizeOCR(data.ocr),
     workflow: normalizeWorkflow(data.workflow),
@@ -319,6 +345,8 @@ function populate(value) {
   $("trim").checked = data.trim;
   $("hd").checked = data.hd;
   tone.set(data.enhance);
+  $("full").checked = data.full;
+  shadow.set(data.shadow);
   updateLogo(data.logoData);
   drag.set(data.offset);
   ocr.set(data.ocr);
@@ -358,7 +386,7 @@ async function render(p, i, d, { raw = false, base = false, boxes = {} } = {}) {
   const originalImage = await load(p.files[i]);
   const img =
     !raw && (base || d.workflow.includes("subject")) && isAI(d)
-      ? await cutout(p.files[i], d.mode === "kit", d.hd, originalImage)
+      ? await cutout(p.files[i], d.mode === "kit", d.hd, originalImage, d.full)
       : originalImage;
   const s = +d.size;
   const c = document.createElement("canvas");
@@ -388,8 +416,17 @@ async function render(p, i, d, { raw = false, base = false, boxes = {} } = {}) {
     const t = temp.getContext("2d");
     if (d.mask.length) applyMask(t, originalImage, d.mask);
     inspectPhoto(d.mode === "keep" && !d.mask.length ? undefined : temp);
-    if (activeEnhance(d.enhance)) enhance(t, d.enhance);
+    if (activeEnhance(d.enhance)) {
+      const warning = enhance(t, d.enhance, originalImage);
+      if (warning) warnings.push(warning);
+    }
     return temp;
+  }
+  function composite(source, rect, crop = null) {
+    const warning = drawShadow(ctx, source, crop, rect, d.shadow);
+    if (warning) warnings.push(warning);
+    if (crop) ctx.drawImage(source, ...crop, ...rect);
+    else ctx.drawImage(source, ...rect);
   }
   function subject() {
     if (d.trim) {
@@ -407,10 +444,10 @@ async function render(p, i, d, { raw = false, base = false, boxes = {} } = {}) {
       const zoom = (s * d.scale) / 100 / Math.max(crop[2], crop[3]),
         width = crop[2] * zoom,
         height = crop[3] * zoom;
-      ctx.drawImage(
+      composite(
         temp,
-        ...crop,
-        ...place("subject", (s - width) / 2, (s - height) / 2, width, height),
+        place("subject", (s - width) / 2, (s - height) / 2, width, height),
+        crop,
       );
       temp.width = 0;
       return;
@@ -418,11 +455,11 @@ async function render(p, i, d, { raw = false, base = false, boxes = {} } = {}) {
     const rect = place("subject", (s - w) / 2, (s - h) / 2, w, h);
     if (d.mask.length || d.mode === "solid" || activeEnhance(d.enhance)) {
       const temp = prepare(w, h);
-      ctx.drawImage(temp, ...rect);
+      composite(temp, rect);
       temp.width = 0;
     } else {
       inspectPhoto(isAI(d) ? img : undefined);
-      ctx.drawImage(img, ...rect);
+      composite(img, rect);
     }
   }
   if (base) {
@@ -434,7 +471,7 @@ async function render(p, i, d, { raw = false, base = false, boxes = {} } = {}) {
     ocr() {
       ctx.save();
       if (drawOCR(ctx, s, d.ocr, (str) => expand(str, p, i)))
-        warnings.push("渐变修复已回退到底色覆盖，请检查文字区域");
+        warnings.push("背景修复已回退到底色覆盖，请检查文字区域");
       ctx.restore();
     },
     text() {
@@ -745,7 +782,9 @@ $("paint").onclick = async () => {
   $("paint").disabled = true;
   try {
     const img = await load(file),
-      result = isAI(d) ? await cutout(file, d.mode === "kit", d.hd, img) : img;
+      result = isAI(d)
+        ? await cutout(file, d.mode === "kit", d.hd, img, d.full)
+        : img;
     if (draft !== target) return;
     const k = Math.min(1, 2000 / Math.max(img.width, img.height)),
       w = Math.max(1, Math.round(k * img.width)),
@@ -816,6 +855,9 @@ async function preview() {
           : "默认方案";
     const boxes = {},
       d = routed ? normalize(preset.settings) : capture();
+    $("modelOption").hidden = $("edgeOption").hidden;
+    $("models").hidden = !isAI(d) && $("edgeOption").hidden;
+    if (isAI(d) && d.full && !loadedFull) $("models").open = true;
     $("busy").hidden = !isAI(d) || original || !d.workflow.includes("subject");
     const next = previewQueue.then(() => {
       if (v === version)
@@ -863,7 +905,7 @@ $("edit").onchange = preview;
 $("rules").oninput = (e) => {
   if (
     keys.includes(e.target.id) ||
-    ["cover", "trim", "hd"].includes(e.target.id)
+    ["cover", "trim", "hd", "full"].includes(e.target.id)
   )
     preview();
 };
