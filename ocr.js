@@ -1,3 +1,4 @@
+import { repairTexture } from "./texture.js";
 import { repairGradient } from "./repair.js";
 import { recognizeOriented } from "./orientation.js";
 async function engine() {
@@ -71,8 +72,11 @@ export function drawOCR(ctx, s, settings, expand) {
       h = Math.min(s, Math.round((row.y + row.h) * s) + pad) - y;
     if (!(w > 0 && h > 0)) continue;
     ctx.save();
-    if (!row.repair || !repairGradient(ctx, x, y, w, h, s)) {
-      if (row.repair) fallback = true;
+    const repaired =
+      (row.texture && repairTexture(ctx, x, y, w, h, s, settings)) ||
+      (row.repair && repairGradient(ctx, x, y, w, h, s));
+    if (!repaired) {
+      if (row.repair || row.texture) fallback = true;
       ctx.fillStyle = row.auto ? sample(ctx, x, y, w, h, s) : row.paper;
       ctx.fillRect(x, y, w, h);
     }
@@ -95,7 +99,7 @@ export function drawOCR(ctx, s, settings, expand) {
 export function setupOCR(container, getCanvas, refresh) {
   container.innerHTML = `<strong>原图文字替换</strong>
   <button type="button">识别当前图片的中英文</button>
-  <small>勾选要覆盖的文字行。批量时按相同位置覆盖，适用于版式一致的图片。渐变修复根据周围颜色填充，边缘复杂或取样不足时退回底色覆盖。请先预览。</small>
+  <small>勾选要覆盖的文字行。批量时按相同位置覆盖，适用于版式一致的图片。纹理修复取自邻近区域，适合重复纹理，可能复制周边细节。两项都选时先尝试纹理，再尝试渐变，失败则退回底色覆盖。请先预览。</small>
   <div aria-live="polite" hidden></div><div hidden></div>`;
   container.insertAdjacentHTML(
     "beforeend",
@@ -113,6 +117,7 @@ export function setupOCR(container, getCanvas, refresh) {
         "display:grid;gap:8px;margin-bottom:10px;min-width:0";
       panel.innerHTML = `<label style="white-space:normal;overflow-wrap:anywhere"><input type="checkbox" data-key="enabled"><span></span></label>
       <input data-key="text" placeholder="留空擦除，或输入 {SKU} 等">
+      <label><input type="checkbox" data-key="texture">尝试邻近纹理修复</label>
       <label><input type="checkbox" data-key="repair">尝试渐变背景修复</label>
       <label><input type="checkbox" data-key="auto">自动取色
       <input type="color" data-key="paper" aria-label="覆盖底色">字色<input type="color" data-key="ink" aria-label="替换字色"></label>`;
@@ -207,6 +212,7 @@ export function normalizeOCR(value) {
             ink,
             paper,
             auto,
+            texture,
             repair,
           }) => ({
             x,
@@ -221,6 +227,7 @@ export function normalizeOCR(value) {
             paper: validColor(paper, "#ffffff"),
             auto: auto !== false,
             repair: repair === true,
+            texture: texture === true,
           }),
         )
     : [];
@@ -245,6 +252,7 @@ export function scanBatch(items, base, commit) {
   dialog.innerHTML = `<h2>逐图识别与替换</h2><p>处理启用原图文字替换的图片，按整行匹配，忽略大小写。每行用 = 分隔，右边留空表示擦除。建议先在同版式图片上试用。</p>
 <textarea rows="5" aria-label="文字词典" placeholder="高品质橡胶=Premium Rubber&#10;MODEL={SKU}"></textarea>
 <label><input type="checkbox" checked>先试当前图片</label><label><input type="checkbox" data-direction>尝试四个方向（较慢）</label>
+<label><input type="checkbox" data-texture>优先尝试邻近纹理修复，适合重复纹理，请核对周边细节</label>
 <label><input type="checkbox" data-repair>尝试渐变背景修复，取样不可靠时退回自动取色</label>
 <p role="status"></p><div style="max-height:32vh;overflow:auto"></div>
 <footer><button>关闭</button><button>开始识别</button><button class="blue" disabled>应用勾选项</button></footer>`;
@@ -253,6 +261,7 @@ export function scanBatch(items, base, commit) {
     status = dialog.querySelector("[role=status]"),
     input = dialog.querySelector("textarea"),
     single = dialog.querySelector("input"),
+    texture = dialog.querySelector("[data-texture]"),
     repair = dialog.querySelector("[data-repair]"),
     direction = dialog.querySelector("[data-direction]");
   let active = false,
@@ -300,6 +309,7 @@ export function scanBatch(items, base, commit) {
       apply.disabled =
       input.disabled =
       single.disabled =
+      texture.disabled =
       repair.disabled =
       direction.disabled =
         true;
@@ -325,7 +335,6 @@ export function scanBatch(items, base, commit) {
             dict,
           );
           for (const row of rows) {
-            row.repair = repair.checked;
             const check = document.createElement("input"),
               label = document.createElement("label");
             check.type = "checkbox";
@@ -371,6 +380,7 @@ export function scanBatch(items, base, commit) {
         close.disabled =
         input.disabled =
         single.disabled =
+        texture.disabled =
         repair.disabled =
         direction.disabled =
           false;
@@ -384,7 +394,9 @@ export function scanBatch(items, base, commit) {
     for (const { check, item, row } of results)
       if (check.checked) {
         if (!selected.has(item)) selected.set(item, []);
-        selected.get(item).push(row);
+        selected
+          .get(item)
+          .push({ ...row, texture: texture.checked, repair: repair.checked });
       }
     if (!selected.size) {
       status.textContent = "请先勾选需要替换的行";
