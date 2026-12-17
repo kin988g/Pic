@@ -246,3 +246,54 @@ dialog::backdrop {
     height: 65vh;
   }
 }
+.info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: center;
+  flex-wrap: wrap;
+  padding-bottom: 10px;
+  font-size: 12px;
+}
+.info small {
+  background: #e5eaff;
+  color: #304ab4;
+}
+#stage {
+  display: grid;
+  place-items: center;
+  color: #80552d;
+  overflow: hidden;
+}
+#rules article,
+#presets {
+  grid-template-columns: minmax(0, 1fr);
+}
+#rules select,
+#rules input {
+  max-width: 100%;
+}
+#rules details {
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+}
+#rules summary {
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+#presets {
+  display: grid;
+  gap: 9px;
+  margin-top: 12px;
+  font-size: 13px;
+}
+#defaults[inert] {
+  opacity: 0.55;
+}
+#rules article small {
+  line-height: 1.6;
+}
+#rules #presets button {
+  padding: 7px 9px;
+}

@@ -61,6 +61,7 @@ function list() {
     )
       continue;
     let b = button("list", "", () => {
+      $("edit").checked = false;
       current = p;
       idx = 0;
       list();
@@ -126,11 +127,11 @@ async function load(file) {
     URL.revokeObjectURL(img.src);
   }
 }
-function removeBackground(ctx, w, h) {
+function removeBackground(ctx, w, h, diff) {
   const pixels = ctx.getImageData(0, 0, w, h),
     a = pixels.data;
   const [r, g, b] = a,
-    limit = Number(val("diff")) ** 2;
+    limit = Number(diff) ** 2;
   const queue = new Int32Array(w * h);
   let end = 0;
   function add(n) {
@@ -161,63 +162,219 @@ function removeBackground(ctx, w, h) {
   }
   ctx.putImageData(pixels, 0, 0);
 }
-async function render(p, i, raw = false) {
-  const img = await load(p.files[i]),
-    s = +val("size");
+import { setupDrag } from "./drag";
+import { setupOCR, drawOCR, normalizeOCR } from "./ocr";
+import { setupRules } from "./rules";
+import { setupPresets } from "./presets";
+import { cutout } from "./cutout";
+
+const keys =
+  "size scale mode diff title pos ink font width corner pattern format".split(
+    " ",
+  );
+let logoData = "",
+  logoVersion = 0;
+const drag = setupDrag($("drag"), $("stage"), preview);
+const ocr = setupOCR(
+  $("ocr"),
+  () => render(current, idx, capture(), { base: true }),
+  preview,
+);
+function capture() {
+  return {
+    ...Object.fromEntries(keys.map((k) => [k, val(k)])),
+    bg,
+    cover: $("cover").checked,
+    logoData,
+    offset: drag.get(),
+    ocr: ocr.get(),
+  };
+}
+function normalize(data) {
+  const out = {};
+  for (const k of keys) {
+    const el = $(k),
+      v = data[k];
+    if (
+      typeof v !== "string" ||
+      v.length > 4096 ||
+      (el.options && ![...el.options].some((o) => o.value === v)) ||
+      (el.type === "range" &&
+        (!Number.isFinite(+v) || +v < +el.min || +v > +el.max))
+    )
+      throw Error("无效设置 " + k);
+    out[k] = v;
+  }
+  for (const color of [data.bg, data.ink])
+    if (!/^#[0-9a-f]{6}$/i.test(color)) throw Error("无效颜色");
+  if (
+    data.logoData &&
+    !/^data:image\/png;base64,[a-z0-9+/]+=*$/i.test(data.logoData)
+  )
+    throw Error("Logo 格式错误");
+  const offset = {};
+  for (const key of ["subject", "text", "logo"]) {
+    offset[key] = [0, 1].map((i) => {
+      const n = data.offset?.[key]?.[i];
+      return Number.isFinite(n) && Math.abs(n) <= 1 ? n : 0;
+    });
+  }
+  return {
+    ...out,
+    offset,
+    bg: data.bg,
+    logoData: data.logoData || "",
+    cover: data.cover === true,
+    ocr: normalizeOCR(data.ocr),
+  };
+}
+function updateLogo(data) {
+  logoVersion++;
+  logoData = data;
+  $("logo").value = "";
+  $("clearLogo").hidden = !data;
+}
+$("clearLogo").onclick = () => {
+  updateLogo("");
+  preview();
+};
+$("logo").onchange = async () => {
+  const file = $("logo").files[0];
+  if (!file) return;
+  const v = ++logoVersion;
+  try {
+    const img = await load(file);
+    if (v !== logoVersion) return;
+    const c = document.createElement("canvas"),
+      k = Math.min(1, 800 / Math.max(img.width, img.height));
+    c.width = Math.max(1, Math.round(img.width * k));
+    c.height = Math.max(1, Math.round(img.height * k));
+    c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+    updateLogo(c.toDataURL());
+    preview();
+  } catch {
+    show("无法读取 Logo");
+  }
+};
+function apply(value) {
+  const data = normalize(value);
+  for (const k of keys) $(k).value = data[k];
+  bg = data.bg;
+  $("cover").checked = data.cover;
+  updateLogo(data.logoData);
+  drag.set(data.offset);
+  ocr.set(data.ocr);
+  colors();
+  $("edit").checked = true;
+  preview();
+}
+let routes;
+const getPresets = setupPresets(
+  $("presets"),
+  capture,
+  apply,
+  () => {
+    routes?.update();
+    $("edit").checked = false;
+    preview();
+  },
+  normalize,
+);
+routes = setupRules($("routes"), getPresets, preview);
+async function render(p, i, d, { raw = false, base = false, boxes = {} } = {}) {
+  const img =
+    !raw && d.mode === "ai" ? await cutout(p.files[i]) : await load(p.files[i]);
+  const s = +d.size;
   const c = document.createElement("canvas");
   c.width = c.height = s;
   const ctx = c.getContext("2d");
   const factor =
-    (s * (raw ? 1 : +val("scale") / 100)) / Math.max(img.width, img.height);
+    (s * (raw ? 1 : d.scale / 100)) / Math.max(img.width, img.height);
   const w = Math.max(1, Math.round(img.width * factor)),
     h = Math.max(1, Math.round(img.height * factor));
   if (raw) {
     ctx.drawImage(img, (s - w) / 2, (s - h) / 2, w, h);
     return c;
   }
-  ctx.fillStyle = bg;
+  ctx.fillStyle = d.bg;
   ctx.fillRect(0, 0, s, s);
-  const temp = document.createElement("canvas");
-  temp.width = w;
-  temp.height = h;
-  let t = temp.getContext("2d");
-  t.drawImage(img, 0, 0, w, h);
-  if ($("mode").selectedIndex) removeBackground(t, w, h);
-  ctx.drawImage(temp, (s - w) / 2, (s - h) / 2);
-  let y = [0.88, 0.12, 0.5][$("pos").selectedIndex] * s,
-    f = (s * val("font")) / 100;
-  if ($("cover").checked) ctx.fillRect(0, y - f * 0.8, s, f * 1.6);
-  ctx.fillStyle = val("ink");
+  function place(layer, x, y, w, h) {
+    const [dx, dy] = d.offset[layer];
+    return (boxes[layer] = [x + dx * s, y + dy * s, w, h]);
+  }
+  const rect = place("subject", (s - w) / 2, (s - h) / 2, w, h);
+  if (d.mode === "solid") {
+    const temp = document.createElement("canvas");
+    temp.width = w;
+    temp.height = h;
+    const t = temp.getContext("2d");
+    t.drawImage(img, 0, 0, w, h);
+    removeBackground(t, w, h, d.diff);
+    ctx.drawImage(temp, ...rect);
+  } else ctx.drawImage(img, ...rect);
+  if (base) return c;
+  ctx.save();
+  drawOCR(ctx, s, d.ocr, (str) => expand(str, p, i));
+  ctx.restore();
+  const y = { 底部: 0.88, 顶部: 0.12, 居中: 0.5 }[d.pos] * s;
+  const f = (s * d.font) / 100;
+  const text = expand(d.title, p, i);
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.font = "bold " + f + "px sans-serif";
-  ctx.fillText(expand(val("title"), p, i), s / 2, y, s * 0.94);
-  if ($("logo").files.length) {
-    const logo = await load($("logo").files[0]),
-      k = (s * val("width")) / 100 / Math.max(logo.width, logo.height);
+  const tw = Math.min(ctx.measureText(text).width, s * 0.94);
+  const [tx, ty] = place("text", (s - tw) / 2, y - f * 0.65, tw, f * 1.3);
+  if (!text) delete boxes.text;
+  if (d.cover) ctx.fillRect(0, ty - 0.15 * f, s, f * 1.6);
+  ctx.fillStyle = d.ink;
+  ctx.fillText(text, tx + tw / 2, ty + f * 0.65, s * 0.94);
+  if (d.logoData) {
+    const logo = new Image();
+    logo.src = d.logoData;
+    await logo.decode();
+    const k = (s * d.width) / 100 / Math.max(logo.width, logo.height);
     ctx.drawImage(
       logo,
-      val("corner").includes("左") ? s * 0.04 : s * 0.96 - logo.width * k,
-      val("corner").includes("上") ? s * 0.04 : s * 0.96 - logo.height * k,
-      logo.width * k,
-      logo.height * k,
+      ...place(
+        "logo",
+        d.corner.includes("左") ? s * 0.04 : s * 0.96 - logo.width * k,
+        d.corner.includes("上") ? s * 0.04 : s * 0.96 - logo.height * k,
+        logo.width * k,
+        logo.height * k,
+      ),
     );
   }
   return c;
 }
 async function preview() {
   const v = ++version;
-  $("tol").hidden = !$("mode").selectedIndex;
+  $("tol").hidden = val("mode") !== "solid";
   $("file").textContent = current.files[idx].name;
   $("page").textContent = idx + 1 + " / " + current.files.length;
   try {
-    let c = await render(current, idx, original);
-    if (v === version) $("stage").replaceChildren(c);
-  } catch {
-    if (v === version) $("stage").textContent = "图片或 Logo 无法读取";
+    const preset = routes?.resolve(current, idx);
+    if (!preset) $("edit").checked = false;
+    const routed = preset && !$("edit").checked;
+    $("routing").hidden = !preset;
+    $("defaults").inert = !!routed;
+    $("note").textContent = preset ? "导出预设 · " + preset.name : "默认方案";
+    const boxes = {},
+      d = routed ? normalize(preset.settings) : capture();
+    $("busy").hidden = d.mode !== "ai" || original;
+    const c = await render(current, idx, d, { raw: original, boxes });
+    if (v !== version) return;
+    $("stage").replaceChildren(c);
+    drag.bind(c, routed ? {} : boxes);
+  } catch (e) {
+    if (v === version) $("stage").textContent = "预览失败 · " + e.message;
+  } finally {
+    if (v === version) $("busy").hidden = true;
   }
 }
-$("rules").oninput = preview;
+$("edit").onchange = preview;
+$("rules").oninput = (e) => {
+  if (keys.includes(e.target.id) || e.target.id === "cover") preview();
+};
 $("search").oninput = list;
 $("compare").onclick = () => {
   original = !original;
@@ -229,6 +386,7 @@ for (const [id, d] of [
   ["next", 1],
 ])
   $(id).onclick = () => {
+    $("edit").checked = false;
     idx = (idx + d + current.files.length) % current.files.length;
     preview();
   };
@@ -250,6 +408,7 @@ $("run").onclick = async () => {
     );
     if (!result.products.length)
       throw Error("没有可用匹配\n" + result.errors.join("\n"));
+    $("edit").checked = false;
     products = result.products;
     errors = result.errors;
     current = products[0];
@@ -266,6 +425,7 @@ $("run").onclick = async () => {
   }
 };
 $("save").onclick = async () => {
+  const defaults = structuredClone(capture());
   const files = Object.create(null),
     used = new Set(),
     bad = [];
@@ -277,12 +437,14 @@ $("save").onclick = async () => {
       for (const [i, file] of p.files.entries()) {
         $("status").textContent = "处理中 " + ++done;
         try {
-          const c = await render(p, i),
+          const preset = routes.resolve(p, i),
+            d = preset ? normalize(preset.settings) : defaults,
+            c = await render(p, i, d),
             blob = await new Promise((resolve) =>
-              c.toBlob(resolve, "image/" + val("format"), 0.92),
+              c.toBlob(resolve, "image/" + d.format, 0.92),
             );
           const base =
-            expand(val("pattern"), p, i)
+            expand(d.pattern, p, i)
               .replace(/[\\/:*?"<>|\x00-\x1f]/g, "_")
               .trim()
               .slice(0, 120) || "pic";
@@ -293,8 +455,8 @@ $("save").onclick = async () => {
           used.add(name.toLowerCase());
           files[name] = new Uint8Array(await blob.arrayBuffer());
           c.width = 0;
-        } catch {
-          bad.push(file.name);
+        } catch (e) {
+          bad.push(file.name + " · " + e.message);
         }
       }
     if (used.size) {
