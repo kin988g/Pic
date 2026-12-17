@@ -1,3 +1,4 @@
+import { cacheKey, cacheOp } from "./seo.js";
 import { Zip, ZipPassThrough } from "fflate";
 
 export function allocateName(used, base, type) {
@@ -11,8 +12,51 @@ export function allocateName(used, base, type) {
   return name;
 }
 
+function cell(value) {
+  let text = String(value);
+  if (/^[\s\u0000-\u001f]*[=+@\-＝＋＠－]/u.test(text)) text = "'" + text;
+  return '"' + text.replaceAll('"', '""') + '"';
+}
+
+export function manifestRows(rows) {
+  const list = rows.filter((row) => row.meta);
+  if (!list.length) return rows;
+  const lines = ["SKU,filename,alt,width,height,bytes"];
+  for (const { name, blob, meta } of list)
+    lines.push(
+      [meta.sku, name, meta.alt, meta.width, meta.height, blob.size]
+        .map(cell)
+        .join(","),
+    );
+  return [
+    ...rows,
+    {
+      name: "images.csv",
+      blob: new Blob(["\ufeff", lines.join("\r\n")], {
+        type: "text/csv;charset=utf-8",
+      }),
+    },
+  ];
+}
+
+// fflate's pass-through entries use ZIP32 with UTF-8 names in both headers.
+// Reserve extra bytes for descriptors and optional metadata.
+export function checkZip(rows) {
+  const encoder = new TextEncoder();
+  let size = 22;
+  if (rows.length >= 65535) throw Error("文件数量超出 ZIP 限制，请分批导出");
+  for (const { name, blob } of rows) {
+    const bytes = encoder.encode(name).length;
+    size += blob.size + 128 + 2 * bytes;
+    if (bytes >= 65535 || size >= 0xffffffff)
+      throw Error("超出 ZIP 容量限制，请减少尺寸或分批导出");
+  }
+}
+
 // Store compressed images unchanged. Keep large buffers out of the JS heap between files.
 export async function packImages(rows) {
+  rows = manifestRows(rows);
+  checkZip(rows);
   const parts = [];
   const zip = new Zip((err, chunk) => {
     if (err) throw err;
@@ -65,7 +109,9 @@ export async function runExport(items, process) {
   }));
   const used = new Set();
   const failed = () => rows.filter((row) => row.failure);
-  const successful = () => rows.filter((row) => row.blob);
+  const successful = () => rows.flatMap((row) => row.outputs ?? []);
+  let hits = 0,
+    cacheIssue = false;
   const messages = () =>
     rows.flatMap((row) =>
       row.failure
@@ -82,9 +128,12 @@ export async function runExport(items, process) {
   const closed = new Promise((resolve) => (modal.onclose = resolve));
   function update() {
     progress.max = rows.length;
-    progress.value = used.size + failed().length;
+    const finished = rows.filter((r) => r.outputs).length;
+    progress.value = finished + failed().length;
     const notices = messages();
-    stats.textContent = `${progress.value} / ${rows.length} 张 · 成功 ${used.size} · 失败 ${failed().length} · 提醒 ${notices.length - failed().length}`;
+    stats.textContent = `${progress.value} / ${rows.length} 张 · 成功 ${finished} · 成图 ${used.size} · 失败 ${failed().length} · 提醒 ${notices.length - failed().length}`;
+    if (hits) stats.textContent += " · 复用 " + hits;
+    if (cacheIssue) stats.textContent += " · 缓存不可用，已正常处理";
     log.textContent = notices.join("\n");
     log.hidden = !notices.length;
     pause.hidden = cancel.hidden = !running || cancelled;
@@ -114,7 +163,7 @@ export async function runExport(items, process) {
     try {
       download(await packImages(successful()), "Pic-Studio.zip");
       note.textContent = "已请求下载 ZIP，若下载未启动可再次点击下载。";
-      if (auto && !messages().length) modal.close();
+      if (auto && !messages().length && !cacheIssue) modal.close();
     } catch (e) {
       note.textContent = "打包失败，请重试。" + e.message;
     } finally {
@@ -133,11 +182,41 @@ export async function runExport(items, process) {
       if (cancelled) break;
       note.textContent = row.source;
       try {
-        const { blob, base, warnings = [] } = await process(row.item);
-        if (!blob?.size) throw Error("图片内容为空");
-        row.name = allocateName(used, base, blob.type);
-        row.blob = blob;
-        row.warnings = warnings;
+        let result, key;
+        if (row.item.d?.seo?.resume) {
+          try {
+            key = await cacheKey(row.item);
+            result = await cacheOp("get", key);
+            if (result) hits++;
+          } catch {
+            cacheIssue = true;
+          }
+        }
+        if (!result) {
+          result = await process(row.item);
+          if (key) {
+            try {
+              await cacheOp("put", key, result);
+            } catch {
+              cacheIssue = true;
+            }
+          }
+        }
+        const outputs = [result, ...(result.variants ?? [])];
+        if (
+          outputs.some(
+            (o) =>
+              !o.blob?.size || !/^image\/(webp|jpeg|png)$/.test(o.blob.type),
+          )
+        )
+          throw Error("无法编码图片");
+        row.outputs = outputs.map(({ base, blob, meta }) => ({
+          name: allocateName(used, base, blob.type),
+          blob,
+          meta,
+        }));
+        row.name = row.outputs[0].name;
+        row.warnings = result.warnings ?? [];
       } catch (e) {
         row.failure = e?.message || "无法处理图片";
       }
