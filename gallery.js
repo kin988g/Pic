@@ -2,6 +2,33 @@ import "./gallery.css";
 
 const PAGE_SIZE = 12;
 
+// Spread picks across products, then alternate image positions. Keep the
+// snapshot stable as approvals remove items from a filtered view.
+function representative(items) {
+  if (items.length <= 10) return items.slice();
+  const groups = new Map();
+  for (const item of items) {
+    if (!groups.has(item.p)) groups.set(item.p, []);
+    groups.get(item.p).push(item);
+  }
+  const products = [...groups.values()];
+  const result = [];
+  for (let round = 0; result.length < 10; round++) {
+    const available = products.filter((group) => group.length > round);
+    const count = Math.min(available.length, 10 - result.length);
+    for (let slot = 0; slot < count; slot++) {
+      const index =
+        count === 1
+          ? 0
+          : Math.round((slot * (available.length - 1)) / (count - 1));
+      const group = available[index];
+      const offset = products.length >= 10 ? slot : products.indexOf(group);
+      result.push(group[(offset + round) % group.length]);
+    }
+  }
+  return result;
+}
+
 function thumbnail(canvas) {
   const thumb = document.createElement("canvas");
   thumb.width = thumb.height = 240;
@@ -59,7 +86,8 @@ export function openGallery({
       <label><input type="checkbox">仅看异常</label>
       <select aria-label="审核状态"><option value="">全部状态</option></select>
       <input type="search" aria-label="搜索图片" placeholder="搜索 SKU、文件名、方案">
-      <span>点击图片编辑 · 左右键翻页</span>
+      <button type="button" class="sample" aria-pressed="false">抽检 10 张</button>
+      <button type="button" class="pairs" aria-pressed="false">并排看原图</button>
     </div>
     <div class="gallery-bar review-bar">
       <label><input type="checkbox" class="page-check">本页</label>
@@ -74,6 +102,15 @@ export function openGallery({
     <div class="gallery-grid"></div>
     <div class="gallery-pages"><button type="button">上一页</button><span></span><button type="button">下一页</button></div>
   `;
+  const sample = dialog.querySelector(".sample");
+  const pairs = dialog.querySelector(".pairs");
+  const originals = new Set();
+  let snapshot = null;
+  function clearCards() {
+    for (const url of originals) URL.revokeObjectURL(url);
+    originals.clear();
+    cards.clear();
+  }
   const [close, check] = dialog.querySelectorAll("button");
   const [prev, next] = dialog.querySelectorAll(".gallery-pages button");
   const [state, preset] = dialog.querySelectorAll("select");
@@ -206,7 +243,7 @@ export function openGallery({
       results.delete(item);
     }
     selected.clear();
-    cards.clear();
+    clearCards();
     navigate(page);
   };
 
@@ -261,6 +298,19 @@ export function openGallery({
     card.innerHTML = `<span class="gallery-box"></span><strong></strong><span class="gallery-rule"></span><span class="gallery-note"></span>`;
     const file = item.p.files[item.i].name;
     const rule = item.p.data.SKU + " · " + (item.name || "默认方案");
+    if (grid.classList.contains("paired")) {
+      const original = document.createElement("span");
+      original.className = "gallery-source";
+      const image = new Image();
+      image.alt = "原图";
+      image.loading = "lazy";
+      image.decoding = "async";
+      const url = URL.createObjectURL(item.p.files[item.i]);
+      originals.add(url);
+      image.src = url;
+      original.append(image);
+      card.prepend(original);
+    }
     card.title = file + " · " + rule;
     card.querySelector("strong").textContent = file;
     card.querySelector(".gallery-rule").textContent = rule;
@@ -284,6 +334,16 @@ export function openGallery({
             .includes(term)),
     );
 
+    const total = subset.length;
+    if (snapshot) subset = subset.filter((item) => snapshot.has(item));
+    const inScope = new Set(subset);
+    for (const item of selected) if (!inScope.has(item)) selected.delete(item);
+    sample.setAttribute("aria-pressed", String(!!snapshot));
+    sample.textContent = snapshot
+      ? "退出抽检"
+      : "抽检 " + Math.min(10, total) + " 张";
+    sample.disabled = !snapshot && !total;
+    selectFiltered.textContent = snapshot ? "全选抽检图片" : "全选筛选结果";
     const pages = Math.max(1, Math.ceil(subset.length / PAGE_SIZE));
     page = Math.min(page, pages - 1);
     const visible = subset.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
@@ -297,13 +357,16 @@ export function openGallery({
           ? "继续检查"
           : "检查全部";
     output.textContent = `已检查 ${results.size} / ${items.length} 张 · 异常 ${issues.length} 张`;
-    pageLabel.textContent = `${page + 1} / ${pages}`;
+    pageLabel.textContent = snapshot
+      ? `抽检中 · 当前 ${subset.length} 张`
+      : `${page + 1} / ${pages}`;
     prev.disabled = !page;
     next.disabled = page + 1 >= pages;
     if (!visible.length) {
-      cards.clear();
-      grid.textContent =
-        state.value || term
+      clearCards();
+      grid.textContent = snapshot
+        ? "当前抽检已无符合条件的图片，请退出抽检查看其余商品"
+        : state.value || term
           ? "当前筛选条件下没有图片"
           : !items.length
             ? "没有可预览的图片"
@@ -314,7 +377,7 @@ export function openGallery({
       visible.length !== cards.size ||
       visible.some((item) => !cards.has(item))
     ) {
-      cards.clear();
+      clearCards();
       for (const item of visible) cards.set(item, makeCard(item));
       grid.replaceChildren(...cards.values());
     }
@@ -396,10 +459,24 @@ export function openGallery({
   };
   prev.onclick = () => navigate(page - 1);
   next.onclick = () => navigate(page + 1);
+  sample.onclick = () => {
+    snapshot = snapshot ? null : new Set(representative(subset));
+    selected.clear();
+    navigate(0);
+  };
+  pairs.onclick = () => {
+    const on = grid.classList.toggle("paired");
+    pairs.setAttribute("aria-pressed", String(on));
+    pairs.textContent = on ? "仅看成品" : "并排看原图";
+    clearCards();
+    update();
+    pump();
+  };
   filter.onchange =
     state.onchange =
     query.oninput =
       () => {
+        snapshot = null;
         selected.clear();
         navigate(0);
       };
@@ -409,7 +486,7 @@ export function openGallery({
     clearCompare();
     compare.remove();
     results.clear();
-    cards.clear();
+    clearCards();
     dialog.remove();
   };
   document.body.append(dialog, compare);
