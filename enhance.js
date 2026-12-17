@@ -1,12 +1,23 @@
 // Each control is saved as a number, never a DOM string. Old presets are neutral.
 const controls = [
-  ["exposure", "曝光", 2, 0.05],
-  ["temperature", "色温", 100, 1],
-  ["tint", "色调", 100, 1],
-  ["contrast", "对比度", 100, 1],
-  ["shadows", "暗部", 100, 1],
+  ["exposure", "曝光", -2, 2, 0.05],
+  ["temperature", "色温", -100, 100, 1],
+  ["tint", "色调", -100, 100, 1],
+  ["contrast", "对比度", -100, 100, 1],
+  ["shadows", "暗部", -100, 100, 1],
+  ["clarity", "清晰度", 0, 100, 1],
+  ["sharpen", "锐化", 0, 100, 1],
 ];
 const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+const LUMA_R = 0.2126;
+const LUMA_G = 0.7152;
+const LUMA_B = 0.0722;
+const SHARPEN_THRESHOLD = 6 / 255;
+
+function smoothstep(edge0, edge1, x) {
+  const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
 
 export function normalizeEnhance(value) {
   const result = { auto: value?.auto === true };
@@ -15,10 +26,10 @@ export function normalizeEnhance(value) {
     // Per-image auto fill would undo the common exposure target.
     result.auto = false;
   }
-  for (const [key, , max, step] of controls) {
+  for (const [key, , min, max, step] of controls) {
     const v = value?.[key];
     result[key] = Number.isFinite(v)
-      ? Math.round(clamp(v, -max, max) * (1 / step)) / (1 / step) || 0
+      ? Math.round(clamp(v, min, max) * (1 / step)) / (1 / step) || 0
       : 0;
   }
   return result;
@@ -155,6 +166,247 @@ export function referenceEV(target, source) {
   return ev;
 }
 
+function boxPassH(inL, inA, outL, outA, width, height, radius) {
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    let sumL = 0;
+    let sumA = 0;
+    let count = 0;
+    const initEnd = Math.min(radius, width - 1);
+    for (let k = 0; k <= initEnd; k++) {
+      sumL += inL[row + k];
+      sumA += inA[row + k];
+      count++;
+    }
+    for (let x = 0; x < width; x++) {
+      const inv = 1 / count;
+      outL[row + x] = sumL * inv;
+      outA[row + x] = sumA * inv;
+      const add = x + 1 + radius;
+      if (add < width) {
+        sumL += inL[row + add];
+        sumA += inA[row + add];
+        count++;
+      }
+      const rem = x - radius;
+      if (rem >= 0) {
+        sumL -= inL[row + rem];
+        sumA -= inA[row + rem];
+        count--;
+      }
+    }
+  }
+}
+
+function boxPassV(inL, inA, outL, outA, width, height, radius) {
+  const colL = new Float64Array(width);
+  const colA = new Float64Array(width);
+  const initEnd = Math.min(radius, height - 1);
+  let count = 0;
+  for (let k = 0; k <= initEnd; k++) {
+    const row = k * width;
+    for (let x = 0; x < width; x++) {
+      colL[x] += inL[row + x];
+      colA[x] += inA[row + x];
+    }
+    count++;
+  }
+  for (let y = 0; y < height; y++) {
+    const inv = 1 / count;
+    const outRow = y * width;
+    for (let x = 0; x < width; x++) {
+      outL[outRow + x] = colL[x] * inv;
+      outA[outRow + x] = colA[x] * inv;
+    }
+    const add = y + 1 + radius;
+    if (add < height) {
+      const addRow = add * width;
+      for (let x = 0; x < width; x++) {
+        colL[x] += inL[addRow + x];
+        colA[x] += inA[addRow + x];
+      }
+      count++;
+    }
+    const rem = y - radius;
+    if (rem >= 0) {
+      const remRow = rem * width;
+      for (let x = 0; x < width; x++) {
+        colL[x] -= inL[remRow + x];
+        colA[x] -= inA[remRow + x];
+      }
+      count--;
+    }
+  }
+}
+
+function gauss3PassH(inL, inA, outL, outA, width, height) {
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const idx = row + x;
+      let sumL = inL[idx] * 2;
+      let sumA = inA[idx] * 2;
+      let w = 2;
+      if (x > 0) {
+        sumL += inL[idx - 1];
+        sumA += inA[idx - 1];
+        w += 1;
+      }
+      if (x + 1 < width) {
+        sumL += inL[idx + 1];
+        sumA += inA[idx + 1];
+        w += 1;
+      }
+      const inv = 1 / w;
+      outL[idx] = sumL * inv;
+      outA[idx] = sumA * inv;
+    }
+  }
+}
+
+function gauss3PassV(inL, inA, outL, outA, width, height) {
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    const hasPrev = y > 0;
+    const hasNext = y + 1 < height;
+    const prevRow = row - width;
+    const nextRow = row + width;
+    for (let x = 0; x < width; x++) {
+      const idx = row + x;
+      let sumL = inL[idx] * 2;
+      let sumA = inA[idx] * 2;
+      let w = 2;
+      if (hasPrev) {
+        sumL += inL[prevRow + x];
+        sumA += inA[prevRow + x];
+        w += 1;
+      }
+      if (hasNext) {
+        sumL += inL[nextRow + x];
+        sumA += inA[nextRow + x];
+        w += 1;
+      }
+      const inv = 1 / w;
+      outL[idx] = sumL * inv;
+      outA[idx] = sumA * inv;
+    }
+  }
+}
+
+// Local midtone micro-contrast (clarity) and thresholded edge-aware unsharp mask (sharpen).
+// All blur passes use alpha-weighted normalized convolution so transparent background
+// pixels can never bleed halos into subject edges, and the alpha channel is never mutated.
+export function applyClarityAndSharpen(
+  rgba,
+  width,
+  height,
+  clarity = 0,
+  sharpen = 0,
+) {
+  const c = Number.isFinite(clarity) ? clamp(clarity, 0, 100) : 0;
+  const s = Number.isFinite(sharpen) ? clamp(sharpen, 0, 100) : 0;
+  if (!rgba || width <= 0 || height <= 0 || (c <= 0 && s <= 0)) return rgba;
+
+  const n = width * height;
+  if (rgba.length < n * 4) return rgba;
+
+  const luma = new Float32Array(n);
+  const alpha = new Float32Array(n);
+  const bufL1 = new Float32Array(n);
+  const bufA1 = new Float32Array(n);
+  const bufL2 = new Float32Array(n);
+  const bufA2 = new Float32Array(n);
+  const delta = new Float32Array(n);
+
+  for (let i = 0; i < n; i++) {
+    const p = i * 4;
+    const a = rgba[p + 3] / 255;
+    alpha[i] = a;
+    if (a > 0) {
+      const l =
+        (LUMA_R * rgba[p] + LUMA_G * rgba[p + 1] + LUMA_B * rgba[p + 2]) / 255;
+      luma[i] = l;
+      bufL1[i] = l * a;
+      bufA1[i] = a;
+    }
+  }
+
+  if (c > 0) {
+    const radius = Math.max(2, Math.round(Math.min(width, height) / 160));
+    boxPassH(bufL1, bufA1, bufL2, bufA2, width, height, radius);
+    boxPassV(bufL2, bufA2, bufL1, bufA1, width, height, radius);
+    boxPassH(bufL1, bufA1, bufL2, bufA2, width, height, radius);
+    boxPassV(bufL2, bufA2, bufL1, bufA1, width, height, radius);
+
+    const amount = (c / 100) * 0.75;
+    for (let i = 0; i < n; i++) {
+      const a = alpha[i];
+      if (a <= 0) continue;
+      const wA = bufA1[i];
+      if (wA <= 1e-6) continue;
+      const l = luma[i];
+      const lBlur = bufL1[i] / wA;
+      const midtoneWeight = 4 * l * (1 - l);
+      delta[i] += amount * (l - lBlur) * midtoneWeight;
+    }
+  }
+
+  if (s > 0) {
+    if (c > 0) {
+      for (let i = 0; i < n; i++) {
+        const a = alpha[i];
+        bufL1[i] = luma[i] * a;
+        bufA1[i] = a;
+      }
+    }
+    gauss3PassH(bufL1, bufA1, bufL2, bufA2, width, height);
+    gauss3PassV(bufL2, bufA2, bufL1, bufA1, width, height);
+
+    const amount = (s / 100) * 1.4;
+    for (let i = 0; i < n; i++) {
+      const a = alpha[i];
+      if (a <= 0) continue;
+      const wA = bufA1[i];
+      if (wA <= 1e-6) continue;
+      const l = luma[i];
+      const lBlur = bufL1[i] / wA;
+      const detail = l - lBlur;
+      const absDetail = Math.abs(detail);
+      if (absDetail <= SHARPEN_THRESHOLD) continue;
+      const gate = smoothstep(
+        SHARPEN_THRESHOLD,
+        SHARPEN_THRESHOLD * 2,
+        absDetail,
+      );
+      delta[i] += clamp(amount * detail * gate, -0.35, 0.35);
+    }
+  }
+
+  for (let i = 0; i < n; i++) {
+    const a = alpha[i];
+    if (a <= 0) continue;
+    const d = delta[i];
+    if (d === 0) continue;
+    const edgeWeight = a >= 235 / 255 ? 1 : a * a;
+    const l = luma[i];
+    const lNext = clamp(l + d * edgeWeight, 0, 1);
+    const p = i * 4;
+    if (l > 1e-4) {
+      const ratio = lNext / l;
+      rgba[p] = clamp(Math.round(rgba[p] * ratio), 0, 255);
+      rgba[p + 1] = clamp(Math.round(rgba[p + 1] * ratio), 0, 255);
+      rgba[p + 2] = clamp(Math.round(rgba[p + 2] * ratio), 0, 255);
+    } else {
+      const add = Math.round((lNext - l) * 255);
+      rgba[p] = clamp(rgba[p] + add, 0, 255);
+      rgba[p + 1] = clamp(rgba[p + 1] + add, 0, 255);
+      rgba[p + 2] = clamp(rgba[p + 2] + add, 0, 255);
+    }
+  }
+
+  return rgba;
+}
+
 export function enhance(ctx, settings, original) {
   if (!activeEnhance(settings)) return;
   const cfg = normalizeEnhance(settings);
@@ -172,17 +424,30 @@ export function enhance(ctx, settings, original) {
   if (!width || !height) return;
   const image = ctx.getImageData(0, 0, width, height);
   const { data } = image;
-  const ev = cfg.exposure + (cfg.auto ? fillLight(data, width, height) : 0);
-  const warmth = cfg.temperature * 0.004;
-  const tint = cfg.tint * 0.002;
-  const r = toneCurve(cfg, 2 ** (ev + warmth + tint + red));
-  const g = toneCurve(cfg, 2 ** (ev - tint + green));
-  const b = toneCurve(cfg, 2 ** (ev - warmth + tint + blue));
-  for (let i = 0; i < data.length; i += 4) {
-    if (!data[i + 3]) continue;
-    data[i] = r[data[i]];
-    data[i + 1] = g[data[i + 1]];
-    data[i + 2] = b[data[i + 2]];
+  const hasTone =
+    cfg.auto ||
+    cfg.exposure !== 0 ||
+    cfg.temperature !== 0 ||
+    cfg.tint !== 0 ||
+    cfg.contrast !== 0 ||
+    cfg.shadows !== 0 ||
+    Boolean(correction);
+  if (hasTone) {
+    const ev = cfg.exposure + (cfg.auto ? fillLight(data, width, height) : 0);
+    const warmth = cfg.temperature * 0.004;
+    const tint = cfg.tint * 0.002;
+    const r = toneCurve(cfg, 2 ** (ev + warmth + tint + red));
+    const g = toneCurve(cfg, 2 ** (ev - tint + green));
+    const b = toneCurve(cfg, 2 ** (ev - warmth + tint + blue));
+    for (let i = 0; i < data.length; i += 4) {
+      if (!data[i + 3]) continue;
+      data[i] = r[data[i]];
+      data[i + 1] = g[data[i + 1]];
+      data[i + 2] = b[data[i + 2]];
+    }
+  }
+  if (cfg.clarity > 0 || cfg.sharpen > 0) {
+    applyClarityAndSharpen(data, width, height, cfg.clarity, cfg.sharpen);
   }
   ctx.putImageData(image, 0, 0);
   return warning;
@@ -192,8 +457,8 @@ export function setupEnhance(container, onChange, getOriginal) {
   container.innerHTML = `<details><summary>照片精修 <small></small></summary>
     <article>
     <label><input type="checkbox">自动补光</label>
-    ${controls.map(([key, label, max, step]) => `<label>${label}<input type="range" aria-label="${label}" data-tone="${key}" min="${-max}" max="${max}" step="${step}" value="0"><output style="min-width:5em;text-align:right;font-variant-numeric:tabular-nums"></output></label>`).join("")}
-    <small>自动补光按每张照片单独计算，最多增加 0.35 EV。白平衡可用色温（冷到暖）和色调（绿到洋红）微调。</small>
+    ${controls.map(([key, label, min, max, step]) => `<label>${label}<input type="range" aria-label="${label}" data-tone="${key}" min="${min}" max="${max}" step="${step}" value="0"><output style="min-width:5em;text-align:right;font-variant-numeric:tabular-nums"></output></label>`).join("")}
+    <small>自动补光按每张照片单独计算，最多增加 0.35 EV。白平衡可用色温（冷到暖）和色调（绿到洋红）微调；清晰度与锐化仅作用于主体并防边缘光晕。</small>
     <button type="button">重置精修</button>
     <div data-reference>
       <p>同批校色 · 适用于同一浅灰色布景。以当前原图四边为参考，统一曝光和白平衡。启用后关闭自动补光。</p>
@@ -227,8 +492,9 @@ export function setupEnhance(container, onChange, getOriginal) {
       .filter(Boolean)
       .join(" · ");
     for (const input of sliders) {
+      const signed = Number(input.min) < 0;
       input.nextElementSibling.value =
-        (input.valueAsNumber > 0 ? "+" : "") +
+        (signed && input.valueAsNumber > 0 ? "+" : "") +
         input.value +
         (input.dataset.tone === "exposure" ? " EV" : "");
     }

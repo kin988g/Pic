@@ -1,10 +1,23 @@
 const OPAQUE_ALPHA = 235;
 const LOW_ALPHA = 48;
+const BG_SAMPLE_MAX_ALPHA = 24;
+const BG_FALLBACK_MAX_ALPHA = 80;
+const MIN_UNMIX_ALPHA = 0.18;
+const MIN_FG_BG_DIST = 24;
 
 const clamp = (v, min = 0, max = 1) => Math.max(min, Math.min(max, v));
 
 function unit(v) {
   return Number.isFinite(v) ? Math.round(clamp(v, 0, 1) * 100) / 100 || 0 : 0;
+}
+
+function colorDist(a, b) {
+  return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+}
+
+function smoothstep(edge0, edge1, x) {
+  const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
 }
 
 export function normalizeDefringe(value) {
@@ -15,7 +28,7 @@ export function normalizeDefringe(value) {
 }
 
 // Precomputed inverse Euclidean distances for 3x3 (inner) and 5x5 (outer ring)
-// neighborhoods so edge pixels can sample nearby opaque foreground pixels fast.
+// neighborhoods so edge pixels can sample nearby foreground/background fast.
 const RING_1 = [
   [-1, 0, 1],
   [1, 0, 1],
@@ -36,7 +49,7 @@ for (let dy = -2; dy <= 2; dy++) {
   }
 }
 
-function sampleForeground(rgba, width, height, x, y, ring) {
+function sampleForeground(src, width, height, x, y, ring) {
   let sumR = 0;
   let sumG = 0;
   let sumB = 0;
@@ -46,22 +59,158 @@ function sampleForeground(rgba, width, height, x, y, ring) {
     const ny = y + ring[k][1];
     if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
     const ni = (ny * width + nx) * 4;
-    const na = rgba[ni + 3];
+    const na = src[ni + 3];
     if (na < OPAQUE_ALPHA) continue;
     const w = (na / 255) * ring[k][2];
-    sumR += rgba[ni] * w;
-    sumG += rgba[ni + 1] * w;
-    sumB += rgba[ni + 2] * w;
+    sumR += src[ni] * w;
+    sumG += src[ni + 1] * w;
+    sumB += src[ni + 2] * w;
     wSum += w;
   }
   if (!wSum) return null;
   return [sumR / wSum, sumG / wSum, sumB / wSum];
 }
 
-// Purify color-contaminated semi-transparent cutout edges without touching
-// interior opaque pixels (alpha >= 235) or fully transparent pixels (alpha === 0).
-// Because opaque source pixels are never mutated, reading in-place has no order bias.
-export function applyDefringe(rgba, width, height, strength) {
+function sampleLowAlphaBackground(src, width, height, x, y, ring, maxAlpha) {
+  let sumR = 0;
+  let sumG = 0;
+  let sumB = 0;
+  let wSum = 0;
+  for (let k = 0; k < ring.length; k++) {
+    const nx = x + ring[k][0];
+    const ny = y + ring[k][1];
+    if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+    const ni = (ny * width + nx) * 4;
+    const na = src[ni + 3];
+    if (na === 0 || na > maxAlpha) continue;
+    const w = ((maxAlpha + 1 - na) / (maxAlpha + 1)) * ring[k][2];
+    sumR += src[ni] * w;
+    sumG += src[ni + 1] * w;
+    sumB += src[ni + 2] * w;
+    wSum += w;
+  }
+  if (!wSum) return null;
+  return [sumR / wSum, sumG / wSum, sumB / wSum];
+}
+
+function estimateBackground(src, width, height, x, y, fg, obs, alphaByte) {
+  const direct =
+    sampleLowAlphaBackground(
+      src,
+      width,
+      height,
+      x,
+      y,
+      RING_1,
+      BG_SAMPLE_MAX_ALPHA,
+    ) ||
+    sampleLowAlphaBackground(
+      src,
+      width,
+      height,
+      x,
+      y,
+      RING_2,
+      BG_SAMPLE_MAX_ALPHA,
+    );
+  if (direct) return direct;
+
+  const softCap = Math.min(BG_FALLBACK_MAX_ALPHA, Math.floor(alphaByte * 0.6));
+  if (softCap > 0) {
+    const outer =
+      sampleLowAlphaBackground(src, width, height, x, y, RING_1, softCap) ||
+      sampleLowAlphaBackground(src, width, height, x, y, RING_2, softCap);
+    if (outer) return outer;
+  }
+
+  if (!fg) return null;
+  const a = alphaByte / 255;
+  const denomBg = Math.max(1 - a, 0.15);
+  return [
+    clamp((obs[0] - a * fg[0]) / denomBg, 0, 255),
+    clamp((obs[1] - a * fg[1]) / denomBg, 0, 255),
+    clamp((obs[2] - a * fg[2]) / denomBg, 0, 255),
+  ];
+}
+
+// Physical foreground color unmixing from I = a * F + (1 - a) * B.
+// Combines the exact unmixed estimate with the local opaque foreground mean
+// weighted by alpha confidence so high-alpha edges keep metallic highlights
+// while very low-alpha pixels avoid 1/a noise amplification.
+export function unmixPixel(obs, alpha, fg, bg) {
+  const r0 = clamp(Number.isFinite(obs?.[0]) ? obs[0] : 0, 0, 255);
+  const g0 = clamp(Number.isFinite(obs?.[1]) ? obs[1] : 0, 0, 255);
+  const b0 = clamp(Number.isFinite(obs?.[2]) ? obs[2] : 0, 0, 255);
+  const a = Number.isFinite(alpha)
+    ? clamp(alpha > 1 ? alpha / 255 : alpha, 0, 1)
+    : 0;
+
+  const hasFg =
+    Array.isArray(fg) &&
+    fg.length >= 3 &&
+    Number.isFinite(fg[0]) &&
+    Number.isFinite(fg[1]) &&
+    Number.isFinite(fg[2]);
+  const hasBg =
+    Array.isArray(bg) &&
+    bg.length >= 3 &&
+    Number.isFinite(bg[0]) &&
+    Number.isFinite(bg[1]) &&
+    Number.isFinite(bg[2]);
+
+  if (!hasFg && !hasBg) return [r0, g0, b0];
+  if (hasFg && !hasBg) {
+    return [
+      clamp(fg[0], 0, 255),
+      clamp(fg[1], 0, 255),
+      clamp(fg[2], 0, 255),
+    ];
+  }
+
+  const denom = Math.max(a, MIN_UNMIX_ALPHA);
+  const inv = 1 - a;
+  const ur = clamp((r0 - inv * bg[0]) / denom, 0, 255);
+  const ug = clamp((g0 - inv * bg[1]) / denom, 0, 255);
+  const ub = clamp((b0 - inv * bg[2]) / denom, 0, 255);
+
+  if (!hasFg) {
+    const conf = smoothstep(0.12, 0.5, a);
+    return [
+      clamp(r0 + (ur - r0) * conf, 0, 255),
+      clamp(g0 + (ug - g0) * conf, 0, 255),
+      clamp(b0 + (ub - b0) * conf, 0, 255),
+    ];
+  }
+
+  const dFB = colorDist(fg, bg);
+  if (dFB < MIN_FG_BG_DIST) {
+    const keepObs = smoothstep(0.2, 0.85, a);
+    return [
+      clamp(fg[0] + (r0 - fg[0]) * keepObs, 0, 255),
+      clamp(fg[1] + (g0 - fg[1]) * keepObs, 0, 255),
+      clamp(fg[2] + (b0 - fg[2]) * keepObs, 0, 255),
+    ];
+  }
+
+  const dUB = colorDist([ur, ug, ub], bg);
+  const sepByAbs = clamp((dUB - 18) / 22, 0, 1);
+  const sepByRel = clamp((dUB / dFB - 0.06) / 0.1, 0, 1);
+  const sepGate = Math.min(sepByAbs, sepByRel);
+
+  const alphaConf = smoothstep(0.12, 0.72, a);
+  const w = alphaConf * sepGate;
+
+  return [
+    clamp(fg[0] + (ur - fg[0]) * w, 0, 255),
+    clamp(fg[1] + (ug - fg[1]) * w, 0, 255),
+    clamp(fg[2] + (ub - fg[2]) * w, 0, 255),
+  ];
+}
+
+// Dual-estimation physical foreground unmixing for semi-transparent cutout edges.
+// Reads from an immutable snapshot so low-alpha background samples are never
+// biased by scan order, while leaving alpha >= 235 and alpha === 0 untouched.
+export function unmixForeground(rgba, width, height, strength) {
   if (
     !rgba ||
     width <= 0 ||
@@ -72,26 +221,26 @@ export function applyDefringe(rgba, width, height, strength) {
     return rgba;
   }
   const s = clamp(strength, 0, 1);
+  const src = new Uint8ClampedArray(rgba);
   for (let y = 0; y < height; y++) {
     const row = y * width;
     for (let x = 0; x < width; x++) {
       const idx = (row + x) * 4;
-      const a = rgba[idx + 3];
+      const a = src[idx + 3];
       if (a === 0 || a >= OPAQUE_ALPHA) continue;
 
-      const target =
-        sampleForeground(rgba, width, height, x, y, RING_1) ||
-        sampleForeground(rgba, width, height, x, y, RING_2);
+      const obs = [src[idx], src[idx + 1], src[idx + 2]];
+      const fg =
+        sampleForeground(src, width, height, x, y, RING_1) ||
+        sampleForeground(src, width, height, x, y, RING_2);
+      const bg = estimateBackground(src, width, height, x, y, fg, obs, a);
 
-      if (target) {
+      if (fg || bg) {
+        const target = unmixPixel(obs, a / 255, fg, bg);
         const blend = Math.min(1, s * (0.75 + 0.5 * (1 - a / OPAQUE_ALPHA)));
-        rgba[idx] = Math.round(rgba[idx] + (target[0] - rgba[idx]) * blend);
-        rgba[idx + 1] = Math.round(
-          rgba[idx + 1] + (target[1] - rgba[idx + 1]) * blend,
-        );
-        rgba[idx + 2] = Math.round(
-          rgba[idx + 2] + (target[2] - rgba[idx + 2]) * blend,
-        );
+        rgba[idx] = Math.round(obs[0] + (target[0] - obs[0]) * blend);
+        rgba[idx + 1] = Math.round(obs[1] + (target[1] - obs[1]) * blend);
+        rgba[idx + 2] = Math.round(obs[2] + (target[2] - obs[2]) * blend);
         if (a < LOW_ALPHA) {
           rgba[idx + 3] = Math.round(a * (1 - s * 0.55 * (1 - a / LOW_ALPHA)));
         }
@@ -101,6 +250,12 @@ export function applyDefringe(rgba, width, height, strength) {
     }
   }
   return rgba;
+}
+
+// Purify color-contaminated semi-transparent cutout edges without touching
+// interior opaque pixels (alpha >= 235) or fully transparent pixels (alpha === 0).
+export function applyDefringe(rgba, width, height, strength) {
+  return unmixForeground(rgba, width, height, strength);
 }
 
 export function drawBacklight(ctx, rect, halo) {
