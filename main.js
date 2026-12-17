@@ -647,6 +647,8 @@ async function render(
       : 0;
     function placeSubject(sw, sh) {
       if (d.autoFit && occupiedBottom > 0) {
+        const marginBottom =
+          d.shadow?.enabled && d.shadow.mode === "ground" ? 0.075 : 0.05;
         const box = computeSafeSubjectBox(
           s,
           sw,
@@ -654,6 +656,7 @@ async function render(
           +d.scale / 100,
           d.offset.subject,
           occupiedBottom,
+          marginBottom,
         );
         return (boxes.subject = [box.x, box.y, box.width, box.height]);
       }
@@ -684,7 +687,7 @@ async function render(
     }
     function prepare(width, height) {
       const temp = surface(img, width, height, d);
-      const t = temp.getContext("2d");
+      const t = temp.getContext("2d", { willReadFrequently: true });
       if (hasCleanup && d.mode !== "keep")
         applyCleanupAlpha(t, width, height, effectiveCleanup);
       if (d.mask.length) applyMask(t, cleanedSource, d.mask);

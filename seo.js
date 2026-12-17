@@ -69,6 +69,16 @@ export function amazonMainSettings(baseSettings = {}) {
     workflow: ["subject"],
     offset: { subject: [0, 0], text: [0, 0], logo: [0, 0] },
     mask: Array.isArray(base.mask) ? base.mask : [],
+    shadow:
+      base.shadow && typeof base.shadow === "object"
+        ? {
+            ...base.shadow,
+            opacity: Number.isFinite(base.shadow.opacity)
+              ? Math.min(26, base.shadow.opacity)
+              : base.shadow.opacity,
+          }
+        : base.shadow,
+    autoFit: false,
     defringe: {
       strength: 0,
       ...(base.defringe ?? {}),
