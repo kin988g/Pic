@@ -4,7 +4,7 @@ const pending = new Map();
 const masks = new WeakMap();
 const kits = new WeakMap();
 
-function predict(rgba) {
+function submit(payload, transfers) {
   if (!worker) {
     worker = new Worker(new URL("./cutout.worker.js", import.meta.url), {
       type: "module",
@@ -26,8 +26,54 @@ function predict(rgba) {
   return new Promise((resolve, reject) => {
     const id = counter++;
     pending.set(id, { resolve, reject });
-    worker.postMessage({ id, rgba }, [rgba.buffer]);
+    worker.postMessage({ id, ...payload }, transfers);
   });
+}
+
+function predict(rgba) {
+  return submit({ rgba }, [rgba.buffer]);
+}
+
+// Process tiles with overlapping read margins, keeping the source image
+// immutable and limiting scratch memory even for 48 MP camera files.
+async function compositeHD(img, mask, output) {
+  const { width, height } = output;
+  const rx = Math.max(1, Math.round((2 * width) / mask.width));
+  const ry = Math.max(1, Math.round((2 * height) / mask.height));
+  const tile = document.createElement("canvas");
+  const step = 1024;
+  tile.width = Math.min(width, step + 2 * rx);
+  tile.height = Math.min(height, step + 2 * ry);
+  const t = tile.getContext("2d", { willReadFrequently: true });
+  const g = output.getContext("2d");
+  for (let y = 0; y < height; y += step) {
+    for (let x = 0; x < width; x += step) {
+      const left = Math.max(0, x - rx),
+        top = Math.max(0, y - ry);
+      const w = Math.min(width, x + step + rx) - left,
+        h = Math.min(height, y + step + ry) - top;
+      t.clearRect(0, 0, w, h);
+      t.drawImage(img, left, top, w, h, 0, 0, w, h);
+      const source = t.getImageData(0, 0, w, h);
+      t.clearRect(0, 0, w, h);
+      t.imageSmoothingQuality = "high";
+      t.drawImage(mask, -left, -top, width, height);
+      const matte = t.getImageData(0, 0, w, h).data;
+      const rgba = source.data;
+      const alpha = await submit({ rgba, matte, width: w, height: h, rx, ry }, [
+        rgba.buffer,
+        matte.buffer,
+      ]);
+      t.putImageData(new ImageData(alpha, w, h), 0, 0);
+      t.globalCompositeOperation = "source-in";
+      t.drawImage(img, left, top, w, h, 0, 0, w, h);
+      t.globalCompositeOperation = "source-over";
+      const cw = Math.min(step, width - x),
+        ch = Math.min(step, height - y);
+      g.drawImage(tile, x - left, y - top, cw, ch, x, y, cw, ch);
+    }
+  }
+  tile.width = 0;
 }
 
 // Only augment saliency when the border gives consistent evidence of a
@@ -82,7 +128,7 @@ async function enrich(primary, rgba, size) {
     combined[i] = Math.max(primary[i], weights[i] * residual[i]);
   return combined;
 }
-export async function cutout(file, multi = false) {
+async function decode(file) {
   const img = new Image(),
     url = URL.createObjectURL(file);
   img.src = url;
@@ -91,6 +137,10 @@ export async function cutout(file, multi = false) {
   } finally {
     URL.revokeObjectURL(url);
   }
+  return img;
+}
+export async function cutout(file, multi = false, hd = false, decoded) {
+  const img = decoded ?? (await decode(file));
   const size = 320,
     mask = document.createElement("canvas");
   mask.width = mask.height = size;
@@ -129,6 +179,10 @@ export async function cutout(file, multi = false) {
   output.width = img.naturalWidth;
   output.height = img.naturalHeight;
   const g = output.getContext("2d");
+  if (hd) {
+    await compositeHD(img, mask, output);
+    return output;
+  }
   g.drawImage(img, 0, 0);
   g.globalCompositeOperation = "destination-in";
   g.imageSmoothingQuality = "high";
