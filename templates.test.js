@@ -94,6 +94,16 @@ test("builtin CIKR templates lock 1024 canvas, logo position and valid layers", 
   const infoLight = builtinTemplates
     .find((t) => t.id === "cikr-info-light")
     .build(base, fakeLogo);
+  assert.equal(infoLight.autoFit, true);
+  assert.deepEqual(infoLight.offset.subject, [0, 0]);
+  const visualDark = builtinTemplates
+    .find((t) => t.id === "cikr-visual-dark")
+    .build({ ...base, autoFit: true }, fakeLogo);
+  assert.equal(visualDark.autoFit, false);
+  const visualLight = builtinTemplates
+    .find((t) => t.id === "cikr-visual-light")
+    .build({ ...base, autoFit: true }, fakeLogo);
+  assert.equal(visualLight.autoFit, false);
   const infoLayers = normalizeLayers(infoLight.layers);
   assert.equal(infoLayers.length, 3);
   assert.equal(infoLayers[0].type, "shape");

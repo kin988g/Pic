@@ -77,3 +77,63 @@ export function drawLines(ctx, layout, x, y, width, align = "center") {
     ),
   );
 }
+
+// Compute a collision-free subject box below upper-region content (header/table/bars).
+// Never enlarges beyond scaleFrac; shrinks and vertically centers into [topBound, bottomBound]
+// while applying the user's drag offset.
+export function computeSafeSubjectBox(
+  canvasSize,
+  subjectW,
+  subjectH,
+  scaleFrac,
+  offset,
+  occupiedBottom,
+  marginBottom = 0.05,
+) {
+  const s = Math.max(1, Number(canvasSize) || 1);
+  const sw = Math.max(1, Number(subjectW) || 1);
+  const sh = Math.max(1, Number(subjectH) || 1);
+  const frac = Number.isFinite(scaleFrac) && scaleFrac > 0 ? scaleFrac : 0.9;
+  const [rawDx = 0, rawDy = 0] = Array.isArray(offset) ? offset : [0, 0];
+  const dx = Number.isFinite(rawDx) ? rawDx : 0;
+  const dy = Number.isFinite(rawDy) ? rawDy : 0;
+
+  const baseZoom = (s * frac) / Math.max(sw, sh);
+  if (!Number.isFinite(occupiedBottom) || occupiedBottom <= 0) {
+    const width = sw * baseZoom;
+    const height = sh * baseZoom;
+    return {
+      x: (s - width) / 2 + dx * s,
+      y: (s - height) / 2 + dy * s,
+      width,
+      height,
+      topBound: 0,
+      bottomBound: s,
+      fitted: false,
+    };
+  }
+
+  const gap = s * 0.032;
+  const mb = Number.isFinite(marginBottom)
+    ? Math.max(0, Math.min(0.4, marginBottom))
+    : 0.05;
+  const topBound = Math.min(s - 1, occupiedBottom + gap);
+  const bottomBound = Math.max(topBound + 1, s * (1 - mb));
+  const availH = Math.max(1, bottomBound - topBound);
+
+  const zoom = Math.min(baseZoom, availH / sh);
+  const width = sw * zoom;
+  const height = sh * zoom;
+  const x = (s - width) / 2 + dx * s;
+  const y = topBound + (availH - height) / 2 + dy * s;
+
+  return {
+    x,
+    y,
+    width,
+    height,
+    topBound,
+    bottomBound,
+    fitted: true,
+  };
+}

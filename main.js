@@ -13,6 +13,13 @@ import {
   drawBacklight,
 } from "./defringe";
 import {
+  setupDeskew,
+  normalizeDeskew,
+  estimateDeskewAngle,
+  applyDeskewCanvas,
+} from "./deskew";
+import { computeSafeSubjectBox } from "./layout";
+import {
   setupEnhance,
   activeEnhance,
   normalizeEnhance,
@@ -25,7 +32,12 @@ import { alphaBounds } from "./frame.js";
 import { detachFiles } from "./project-file.js";
 import read from "read-excel-file";
 import { setupWorkflow, normalizeWorkflow } from "./workflow";
-import { setupLayers, normalizeLayers, drawLayers } from "./layers";
+import {
+  setupLayers,
+  normalizeLayers,
+  drawLayers,
+  measureTopContentBottom,
+} from "./layers";
 import "./layers.css";
 import { inspect } from "./quality";
 import { openGallery } from "./gallery";
@@ -266,6 +278,7 @@ const tone = setupEnhance($("enhance"), preview, () =>
 );
 const shadow = setupShadow($("shadow"), preview);
 const defringe = setupDefringe($("defringe"), preview);
+const deskew = setupDeskew($("deskew"), preview);
 const collage = setupCollage($("collage"), preview);
 const cleanup = setupCleanup(
   $("cleanup"),
@@ -339,10 +352,12 @@ function capture() {
     bgStyle: val("bgStyle"),
     cover: $("cover").checked,
     trim: $("trim").checked,
+    autoFit: $("autoFit").checked,
     hd: $("hd").checked,
     model: val("net"),
     shadow: shadow.get(),
     defringe: defringe.get(),
+    deskew: deskew.get(),
     collage: collage.get(),
     enhance: tone.get(),
     cleanup: cleanup.get(),
@@ -392,10 +407,12 @@ function normalize(data) {
     logoData: data.logoData || "",
     cover: data.cover === true,
     trim: data.trim === true,
+    autoFit: data.autoFit === true,
     hd: data.hd === true,
     model: normalizeModel(data),
     shadow: normalizeShadow(data.shadow),
     defringe: normalizeDefringe(data.defringe),
+    deskew: normalizeDeskew(data.deskew),
     collage: normalizeCollage(data.collage),
     enhance: normalizeEnhance(data.enhance),
     cleanup: normalizeCleanup(data.cleanup),
@@ -441,11 +458,13 @@ function populate(value) {
   $("bgStyle").value = data.bgStyle;
   $("cover").checked = data.cover;
   $("trim").checked = data.trim;
+  $("autoFit").checked = data.autoFit;
   $("hd").checked = data.hd;
   tone.set(data.enhance);
   $("net").value = data.model;
   shadow.set(data.shadow);
   defringe.set(data.defringe);
+  deskew.set(data.deskew);
   collage.set(data.collage);
   cleanup.set(data.cleanup);
   updateLogo(data.logoData);
@@ -600,6 +619,58 @@ async function render(
       const [dx, dy] = d.offset[layer];
       return (boxes[layer] = [x + dx * s, y + dy * s, w, h]);
     }
+    const expandStr = (str) => expand(str, p, i);
+    const occupiedBottom = d.autoFit
+      ? measureTopContentBottom(
+          s,
+          d.workflow.includes("layers") ? d.layers : [],
+          expandStr,
+          {
+            ctx,
+            header: d.workflow.includes("text")
+              ? {
+                  text: expandStr(d.title),
+                  font: +d.font,
+                  pos: d.pos,
+                  cover: d.cover,
+                  offsetY: d.offset?.text?.[1] || 0,
+                }
+              : null,
+          },
+        )
+      : 0;
+    function placeSubject(sw, sh) {
+      if (d.autoFit && occupiedBottom > 0) {
+        const box = computeSafeSubjectBox(
+          s,
+          sw,
+          sh,
+          +d.scale / 100,
+          d.offset.subject,
+          occupiedBottom,
+        );
+        return (boxes.subject = [box.x, box.y, box.width, box.height]);
+      }
+      const zoom = (s * +d.scale) / 100 / Math.max(sw, sh);
+      const width = sw * zoom;
+      const height = sh * zoom;
+      return place("subject", (s - width) / 2, (s - height) / 2, width, height);
+    }
+    function deskewSurface(canvas) {
+      if (!d.deskew?.enabled) return canvas;
+      const t = canvas.getContext("2d", { willReadFrequently: true });
+      const pixels = t.getImageData(0, 0, canvas.width, canvas.height).data;
+      const est = estimateDeskewAngle(
+        pixels,
+        canvas.width,
+        canvas.height,
+        d.deskew,
+      );
+      if (!est.angle) return canvas;
+      const rotated = applyDeskewCanvas(canvas, est.angle);
+      if (rotated !== canvas) canvas.width = 0;
+      return rotated;
+    }
     const warnings = [];
     diagnostics.set(c, warnings);
     function inspectPhoto(subject) {
@@ -667,8 +738,8 @@ async function render(
             );
             const tw = Math.max(1, Math.round(srcImg.width * ratio));
             const th = Math.max(1, Math.round(srcImg.height * ratio));
-            const temp = surface(srcImg, tw, th, d);
-            const t = temp.getContext("2d", { willReadFrequently: true });
+            let temp = surface(srcImg, tw, th, d);
+            let t = temp.getContext("2d", { willReadFrequently: true });
             if (srcHasCleanup && d.mode !== "keep")
               applyCleanupAlpha(t, tw, th, srcCleanup);
             if (isCurrent && d.mask.length) applyMask(t, srcClean, d.mask);
@@ -688,11 +759,17 @@ async function render(
                 warnings.push(warning);
               }
             }
+            temp = deskewSurface(temp);
+            t = temp.getContext("2d", { willReadFrequently: true });
             let crop;
             try {
-              crop = alphaBounds(t.getImageData(0, 0, tw, th).data, tw, th);
+              crop = alphaBounds(
+                t.getImageData(0, 0, temp.width, temp.height).data,
+                temp.width,
+                temp.height,
+              );
             } catch {
-              crop = [0, 0, tw, th];
+              crop = [0, 0, temp.width, temp.height];
             }
             entries.push({ canvas: temp, crop });
           }
@@ -705,15 +782,25 @@ async function render(
             (hasNote ? s * 0.085 : s * 0.04) +
             (d.collage.showLabels ? s * 0.065 : 0);
           const boxW = Math.min(safeW, s * scaleFrac * 1.1);
-          const maxBoxH = Math.max(s * 0.15, s - bottomReserve - s * 0.0625);
-          const boxH = Math.min(maxBoxH, s * scaleFrac * 0.68);
           const [dx, dy] = d.offset.subject;
           const boxX = (s - boxW) / 2 + dx * s;
-          const rawBoxY = (s - boxH) / 2 + dy * s;
-          const boxY = Math.max(
-            s * 0.04,
-            Math.min(s - bottomReserve - boxH, rawBoxY),
-          );
+          let boxH, boxY;
+          if (d.autoFit && occupiedBottom > 0) {
+            const topBound = Math.min(s * 0.82, occupiedBottom + s * 0.032);
+            const bottomBound = Math.max(topBound + 1, s - bottomReserve);
+            const availH = Math.max(1, bottomBound - topBound);
+            boxH = Math.min(availH, s * scaleFrac * 0.68);
+            const rawBoxY = topBound + (availH - boxH) / 2 + dy * s;
+            boxY = Math.max(topBound, Math.min(bottomBound - boxH, rawBoxY));
+          } else {
+            const maxBoxH = Math.max(s * 0.15, s - bottomReserve - s * 0.0625);
+            boxH = Math.min(maxBoxH, s * scaleFrac * 0.68);
+            const rawBoxY = (s - boxH) / 2 + dy * s;
+            boxY = Math.max(
+              s * 0.04,
+              Math.min(s - bottomReserve - boxH, rawBoxY),
+            );
+          }
           const placements = computeCollageLayout(
             entries.map((e) => ({ width: e.crop[2], height: e.crop[3] })),
             { x: boxX, y: boxY, width: boxW, height: boxH, canvasSize: s },
@@ -771,28 +858,42 @@ async function render(
       }
       if (d.trim) {
         const ratio = Math.min(1, 2000 / Math.max(img.width, img.height));
-        const temp = prepare(
+        let temp = prepare(
           Math.max(1, Math.round(img.width * ratio)),
           Math.max(1, Math.round(img.height * ratio)),
         );
-        const t = temp.getContext("2d");
-        const crop = alphaBounds(
-          t.getImageData(0, 0, temp.width, temp.height).data,
-          temp.width,
-          temp.height,
-        );
-        const zoom = (s * d.scale) / 100 / Math.max(crop[2], crop[3]),
-          width = crop[2] * zoom,
-          height = crop[3] * zoom;
-        composite(
-          temp,
-          place("subject", (s - width) / 2, (s - height) / 2, width, height),
-          crop,
-        );
-        temp.width = 0;
+        try {
+          temp = deskewSurface(temp);
+          const t = temp.getContext("2d", { willReadFrequently: true });
+          const crop = alphaBounds(
+            t.getImageData(0, 0, temp.width, temp.height).data,
+            temp.width,
+            temp.height,
+          );
+          composite(temp, placeSubject(crop[2], crop[3]), crop);
+        } finally {
+          temp.width = 0;
+        }
         return;
       }
-      const rect = place("subject", (s - w) / 2, (s - h) / 2, w, h);
+      if (d.deskew?.enabled) {
+        const ratio = Math.min(1, 2000 / Math.max(img.width, img.height));
+        let temp = prepare(
+          Math.max(1, Math.round(img.width * ratio)),
+          Math.max(1, Math.round(img.height * ratio)),
+        );
+        try {
+          temp = deskewSurface(temp);
+          composite(temp, placeSubject(temp.width, temp.height));
+        } finally {
+          temp.width = 0;
+        }
+        return;
+      }
+      const rect =
+        d.autoFit && occupiedBottom > 0
+          ? placeSubject(img.width, img.height)
+          : place("subject", (s - w) / 2, (s - h) / 2, w, h);
       if (
         d.mask.length ||
         d.mode === "solid" ||
@@ -800,7 +901,10 @@ async function render(
         d.defringe.strength > 0 ||
         (hasCleanup && d.mode !== "keep")
       ) {
-        const temp = prepare(w, h);
+        const temp = prepare(
+          Math.max(1, Math.round(rect[2])),
+          Math.max(1, Math.round(rect[3])),
+        );
         composite(temp, rect);
         temp.width = 0;
       } else {
@@ -1283,7 +1387,7 @@ $("rules").oninput = (e) => {
   }
   if (
     keys.includes(e.target.id) ||
-    ["cover", "trim", "hd", "net"].includes(e.target.id)
+    ["cover", "trim", "autoFit", "hd", "net"].includes(e.target.id)
   )
     preview();
 };
