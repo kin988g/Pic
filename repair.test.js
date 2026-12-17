@@ -73,7 +73,7 @@ test("repair handles frame margins and rejects ambiguous edges without writing",
     () => [80, 80, 80, 110],
   ]) {
     const ctx = mock(source);
-    drawOCR(
+    const fallback = drawOCR(
       ctx,
       32,
       normalizeOCR([
@@ -89,6 +89,7 @@ test("repair handles frame margins and rejects ambiguous edges without writing",
         },
       ]),
     );
+    assert.equal(fallback, true);
     assert.deepEqual(ctx.rect, [6, 6, 20, 12]);
     assert.equal(ctx.fillStyle, "#aabbcc");
     assert.equal(ctx.output, undefined);

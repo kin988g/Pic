@@ -32,12 +32,12 @@ def encode(photo):
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
-def mask(page, photo, multi=False):
-    png = page.evaluate("""async ([data,multi]) => {
+def mask(page, photo, multi=False, hd=False):
+    png = page.evaluate("""async ([data,multi,hd]) => {
         const {cutout} = await import('/cutout.js')
         const file = new File([await (await fetch(data)).blob()], 'test.png', {type:'image/png'})
-        return (await cutout(file,multi)).toDataURL()
-    }""", [encode(photo),multi])
+        return (await cutout(file,multi,hd)).toDataURL()
+    }""", [encode(photo),multi,hd])
     alpha = Image.open(io.BytesIO(base64.b64decode(png.split(",")[1]))).getchannel("A")
     assert alpha.size == photo.size
     return alpha.point(lambda i: 255 if i >= 128 else 0, mode="1")
@@ -98,6 +98,11 @@ def run(page):
     kit=mask(page,photo,True)
     shared=count(ImageChops.logical_and(kit,reference))
     print(f"Kit IoU {shared/count(ImageChops.logical_or(kit,reference)):.3f}, recall {shared/count(reference):.3f}")
+    refined=mask(page,photo,True,True)
+    retained=count(ImageChops.logical_and(refined,reference))
+    iou=retained/count(ImageChops.logical_or(refined,reference))
+    print(f"Refined kit IoU {iou:.3f}, recall {retained/count(reference):.3f}")
+    assert iou >= 0.83 and retained >= shared*0.98
     whale = mask(page, sample("rubberwhale1.png"))
     print(f"Rubber whale scene foreground fraction {count(whale)/(whale.width*whale.height):.3f}")
     for name, box in [("whale head", (245,115,285,156)), ("lattice", (25,12,65,52)),

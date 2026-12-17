@@ -1,3 +1,10 @@
+import {
+  setupEnhance,
+  activeEnhance,
+  normalizeEnhance,
+  enhance,
+} from "./enhance";
+import { photoWarnings } from "./photo-check";
 import { showSteps } from "./steps.js";
 import { alphaBounds } from "./frame.js";
 import { detachFiles } from "./project-file.js";
@@ -212,6 +219,7 @@ const ocr = setupOCR(
 const workflow = setupWorkflow($("workflow"), preview);
 const layers = setupLayers($("layers"), preview);
 const seo = setupSEO($("seo"), preview);
+const tone = setupEnhance($("enhance"), preview);
 let mask = [];
 function capture() {
   return {
@@ -219,6 +227,8 @@ function capture() {
     bg,
     cover: $("cover").checked,
     trim: $("trim").checked,
+    hd: $("hd").checked,
+    enhance: tone.get(),
     logoData,
     offset: drag.get(),
     ocr: ocr.get(),
@@ -264,6 +274,8 @@ function normalize(data) {
     logoData: data.logoData || "",
     cover: data.cover === true,
     trim: data.trim === true,
+    hd: data.hd === true,
+    enhance: normalizeEnhance(data.enhance),
     ocr: normalizeOCR(data.ocr),
     workflow: normalizeWorkflow(data.workflow),
     layers: normalizeLayers(data.layers),
@@ -305,6 +317,8 @@ function populate(value) {
   bg = data.bg;
   $("cover").checked = data.cover;
   $("trim").checked = data.trim;
+  $("hd").checked = data.hd;
+  tone.set(data.enhance);
   updateLogo(data.logoData);
   drag.set(data.offset);
   ocr.set(data.ocr);
@@ -339,11 +353,13 @@ routes = setupRules($("routes"), getPresets, () => {
 function isAI(d) {
   return d.mode === "ai" || d.mode === "kit";
 }
+const diagnostics = new WeakMap();
 async function render(p, i, d, { raw = false, base = false, boxes = {} } = {}) {
+  const originalImage = await load(p.files[i]);
   const img =
     !raw && (base || d.workflow.includes("subject")) && isAI(d)
-      ? await cutout(p.files[i], d.mode === "kit")
-      : await load(p.files[i]);
+      ? await cutout(p.files[i], d.mode === "kit", d.hd, originalImage)
+      : originalImage;
   const s = +d.size;
   const c = document.createElement("canvas");
   c.width = c.height = s;
@@ -362,18 +378,27 @@ async function render(p, i, d, { raw = false, base = false, boxes = {} } = {}) {
     const [dx, dy] = d.offset[layer];
     return (boxes[layer] = [x + dx * s, y + dy * s, w, h]);
   }
-  const source = d.mask.length && isAI(d) ? await load(p.files[i]) : img;
+  const warnings = [];
+  diagnostics.set(c, warnings);
+  function inspectPhoto(subject) {
+    if (!base) warnings.push(...photoWarnings(originalImage, subject));
+  }
+  function prepare(width, height) {
+    const temp = surface(img, width, height, d);
+    const t = temp.getContext("2d");
+    if (d.mask.length) applyMask(t, originalImage, d.mask);
+    inspectPhoto(d.mode === "keep" && !d.mask.length ? undefined : temp);
+    if (activeEnhance(d.enhance)) enhance(t, d.enhance);
+    return temp;
+  }
   function subject() {
     if (d.trim) {
       const ratio = Math.min(1, 2000 / Math.max(img.width, img.height));
-      const temp = surface(
-        img,
+      const temp = prepare(
         Math.max(1, Math.round(img.width * ratio)),
         Math.max(1, Math.round(img.height * ratio)),
-        d,
       );
       const t = temp.getContext("2d");
-      if (d.mask.length) applyMask(t, source, d.mask);
       const crop = alphaBounds(
         t.getImageData(0, 0, temp.width, temp.height).data,
         temp.width,
@@ -391,13 +416,14 @@ async function render(p, i, d, { raw = false, base = false, boxes = {} } = {}) {
       return;
     }
     const rect = place("subject", (s - w) / 2, (s - h) / 2, w, h);
-    if (d.mask.length || d.mode === "solid") {
-      const temp = surface(img, w, h, d);
-      if (d.mask.length)
-        applyMask(temp.getContext("2d"), isAI(d) ? source : img, d.mask);
+    if (d.mask.length || d.mode === "solid" || activeEnhance(d.enhance)) {
+      const temp = prepare(w, h);
       ctx.drawImage(temp, ...rect);
       temp.width = 0;
-    } else ctx.drawImage(img, ...rect);
+    } else {
+      inspectPhoto(isAI(d) ? img : undefined);
+      ctx.drawImage(img, ...rect);
+    }
   }
   if (base) {
     subject();
@@ -407,7 +433,8 @@ async function render(p, i, d, { raw = false, base = false, boxes = {} } = {}) {
     subject,
     ocr() {
       ctx.save();
-      drawOCR(ctx, s, d.ocr, (str) => expand(str, p, i));
+      if (drawOCR(ctx, s, d.ocr, (str) => expand(str, p, i)))
+        warnings.push("渐变修复已回退到底色覆盖，请检查文字区域");
       ctx.restore();
     },
     text() {
@@ -488,7 +515,7 @@ function check(p, i, d, boxes, canvas) {
     boxes,
     canvas,
     expand: (str) => expand(str, p, i),
-  });
+  }).concat(diagnostics.get(canvas) || []);
 }
 async function processImage({ p, i, d }) {
   const boxes = {};
@@ -718,7 +745,7 @@ $("paint").onclick = async () => {
   $("paint").disabled = true;
   try {
     const img = await load(file),
-      result = isAI(d) ? await cutout(file, d.mode === "kit") : img;
+      result = isAI(d) ? await cutout(file, d.mode === "kit", d.hd, img) : img;
     if (draft !== target) return;
     const k = Math.min(1, 2000 / Math.max(img.width, img.height)),
       w = Math.max(1, Math.round(k * img.width)),
@@ -756,6 +783,8 @@ $("scanAll").onclick = () => {
   scan.addEventListener("close", () => preview());
 };
 
+// Collapse slider bursts before decoding another full-resolution camera image.
+let previewQueue = Promise.resolve();
 async function preview() {
   const changed = history.record();
   if (changed && !draft) invalidateDefaults();
@@ -765,6 +794,7 @@ async function preview() {
   $("scanAll").hidden = !!draft;
 
   const v = ++version;
+  $("edgeOption").hidden = !isAI({ mode: val("mode") });
   $("tol").hidden = val("mode") !== "solid";
   $("file").textContent = current.files[idx].name;
   $("page").textContent = idx + 1 + " / " + current.files.length;
@@ -787,8 +817,19 @@ async function preview() {
     const boxes = {},
       d = routed ? normalize(preset.settings) : capture();
     $("busy").hidden = !isAI(d) || original || !d.workflow.includes("subject");
-    const c = await render(current, idx, d, { raw: original, boxes });
-    if (v !== version) return;
+    const next = previewQueue.then(() => {
+      if (v === version)
+        return render(current, idx, d, { raw: original, boxes });
+    });
+    previewQueue = next.then(
+      () => {},
+      () => {},
+    );
+    const c = await next;
+    if (v !== version) {
+      if (c) c.width = 0;
+      return;
+    }
     $("stage").replaceChildren(c);
     viewport.bind(c);
     c.classList.toggle("transparent", d.seo.transparent && d.format !== "jpeg");
@@ -820,7 +861,10 @@ async function preview() {
 }
 $("edit").onchange = preview;
 $("rules").oninput = (e) => {
-  if (keys.includes(e.target.id) || ["cover", "trim"].includes(e.target.id))
+  if (
+    keys.includes(e.target.id) ||
+    ["cover", "trim", "hd"].includes(e.target.id)
+  )
     preview();
 };
 $("search").oninput = list;

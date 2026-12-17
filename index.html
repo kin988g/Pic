@@ -129,6 +129,9 @@
               <option value="ai">AI 智能抠图 · 本地运行</option>
               <option value="kit">AI 套装 · 浅色背景多零件</option>
             </select>
+            <label id="edgeOption" hidden>
+              <input type="checkbox" id="hd" />按原图精修边缘（较慢）
+            </label>
             <label id="tol" hidden
               >色差容限<input
                 id="diff"
@@ -142,6 +145,7 @@
               ><input type="checkbox" id="trim" />按可见主体居中并缩放</label
             >
           </article>
+          <article id="enhance"></article>
           <article id="drag"></article>
         </div>
         <div id="content">

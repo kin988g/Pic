@@ -116,6 +116,7 @@ export function setupHistory(capture, apply, refresh) {
   $("redo").onclick = () => move(1);
   document.addEventListener("keydown", (e) => {
     if (
+      $("welcome")?.hidden === false ||
       document.querySelector("dialog[open]") ||
       e.target.matches("input,textarea,select,[contenteditable]")
     )

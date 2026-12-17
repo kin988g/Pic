@@ -59,7 +59,8 @@ function sample(ctx, x, y, w, h, s) {
   );
 }
 export function drawOCR(ctx, s, settings, expand) {
-  if (!Array.isArray(settings)) return;
+  if (!Array.isArray(settings)) return false;
+  let fallback = false;
   for (const row of settings) {
     if (!row.enabled) continue;
     const sideways = row.rotation === 90 || row.rotation === 270;
@@ -71,6 +72,7 @@ export function drawOCR(ctx, s, settings, expand) {
     if (!(w > 0 && h > 0)) continue;
     ctx.save();
     if (!row.repair || !repairGradient(ctx, x, y, w, h, s)) {
+      if (row.repair) fallback = true;
       ctx.fillStyle = row.auto ? sample(ctx, x, y, w, h, s) : row.paper;
       ctx.fillRect(x, y, w, h);
     }
@@ -88,6 +90,7 @@ export function drawOCR(ctx, s, settings, expand) {
     }
     ctx.restore();
   }
+  return fallback;
 }
 export function setupOCR(container, getCanvas, refresh) {
   container.innerHTML = `<strong>原图文字替换</strong>
