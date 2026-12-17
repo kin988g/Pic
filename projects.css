@@ -1,0 +1,68 @@
+.pic-project-open {
+  white-space: nowrap;
+  max-width: 165px;
+}
+.pic-project-open span {
+  text-overflow: ellipsis;
+  overflow: hidden;
+  display: block;
+}
+.pic-project-open[data-error] {
+  color: #a44412;
+}
+.pic-projects {
+  width: min(620px, 95vw);
+  max-height: 86dvh;
+}
+.pic-projects h2 {
+  font-size: 18px;
+  margin: 6px 0 14px;
+}
+.pic-projects p {
+  color: #59657b;
+  line-height: 1.65;
+  font-size: 13px;
+}
+.pic-projects .commands,
+.pic-projects .entry {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.pic-projects button {
+  font-size: 13px;
+  padding: 8px 10px;
+  white-space: nowrap;
+}
+.pic-projects .commands input {
+  flex: 1;
+  min-width: 120px;
+}
+.pic-projects .entry {
+  border-top: 1px solid var(--line);
+  padding: 12px 0;
+}
+.pic-projects .entry > div {
+  min-width: 140px;
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.pic-projects [role="status"] {
+  color: #a44412;
+  overflow-wrap: anywhere;
+}
+.pic-projects .history {
+  max-height: 42vh;
+  overflow: auto;
+}
+.pic-projects .entry button:last-child {
+  color: #b04129;
+}
+.pic-projects h3 {
+  margin: 18px 0 10px;
+  font-size: 15px;
+}
+.pic-projects .entry strong {
+  white-space: normal;
+}
