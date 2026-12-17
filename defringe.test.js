@@ -1,6 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { normalizeDefringe, applyDefringe, drawBacklight } from "./defringe.js";
+import {
+  normalizeDefringe,
+  unmixPixel,
+  unmixForeground,
+  applyDefringe,
+  drawBacklight,
+} from "./defringe.js";
 
 test("normalizeDefringe defaults to zero and clamps invalid or out-of-range values", () => {
   assert.deepEqual(normalizeDefringe(), { strength: 0, halo: 0 });
@@ -125,4 +131,145 @@ test("drawBacklight skips when halo <= 0 and paints a soft cool radial halo when
   assert.equal(stops[stops.length - 1][0], 1);
   assert.equal(stops[stops.length - 1][1], "rgba(215, 224, 240, 0)");
   assert.equal(rects.length, 1);
+});
+
+test("unmixPixel accurately recovers F from physical mix I = 0.5*F + 0.5*B within error <= 2", () => {
+  const cases = [
+    { F: [38, 118, 196], B: [248, 248, 248] },
+    { F: [195, 84, 32], B: [240, 244, 250] },
+    { F: [28, 34, 42], B: [220, 225, 230] },
+  ];
+  for (const { F, B } of cases) {
+    const I = [
+      Math.round(0.5 * F[0] + 0.5 * B[0]),
+      Math.round(0.5 * F[1] + 0.5 * B[1]),
+      Math.round(0.5 * F[2] + 0.5 * B[2]),
+    ];
+    const withFg = unmixPixel(I, 0.5, F, B);
+    const withoutFg = unmixPixel(I, 0.5, null, B);
+    for (let c = 0; c < 3; c++) {
+      assert.ok(
+        Math.abs(withFg[c] - F[c]) <= 2,
+        `expected withFg[${c}]=${withFg[c]} near ${F[c]}`,
+      );
+      assert.ok(
+        Math.abs(withoutFg[c] - F[c]) <= 2,
+        `expected withoutFg[${c}]=${withoutFg[c]} near ${F[c]}`,
+      );
+    }
+  }
+});
+
+test("unmixPixel never explodes at extreme low alpha and falls back safely to local foreground", () => {
+  const fg = [32, 38, 46];
+  const bg = [245, 245, 245];
+  for (const alpha of [0.001, 0.02, 0.08, 0.12]) {
+    const noisyObs = [255, 210, 255];
+    const res = unmixPixel(noisyObs, alpha, fg, bg);
+    for (let c = 0; c < 3; c++) {
+      assert.ok(Number.isFinite(res[c]), `channel ${c} must be finite`);
+      assert.ok(res[c] >= 0 && res[c] <= 255, `channel ${c} out of range: ${res[c]}`);
+      assert.ok(
+        Math.abs(res[c] - fg[c]) <= 1,
+        `extreme low alpha=${alpha} should trust fg=${fg[c]}, got ${res[c]}`,
+      );
+    }
+
+    const resNoFg = unmixPixel(noisyObs, alpha, null, bg);
+    for (let c = 0; c < 3; c++) {
+      assert.ok(Number.isFinite(resNoFg[c]) && resNoFg[c] >= 0 && resNoFg[c] <= 255);
+    }
+  }
+});
+
+test("metallic highlight edge on white backdrop preserves bright highlight detail instead of darkening to body color", () => {
+  const darkBody = [48, 52, 60];
+  const highlight = [205, 212, 222];
+  const whiteBg = [255, 255, 255];
+  const a = 0.7;
+  const obs = [
+    Math.round(a * highlight[0] + (1 - a) * whiteBg[0]),
+    Math.round(a * highlight[1] + (1 - a) * whiteBg[1]),
+    Math.round(a * highlight[2] + (1 - a) * whiteBg[2]),
+  ];
+
+  // Pure function check
+  const unmixed = unmixPixel(obs, a, darkBody, whiteBg);
+  for (let c = 0; c < 3; c++) {
+    assert.ok(
+      Math.abs(unmixed[c] - highlight[c]) <= 6,
+      `expected metallic highlight channel ${c} near ${highlight[c]}, got ${unmixed[c]}`,
+    );
+    assert.ok(
+      unmixed[c] > 180,
+      `metallic highlight must stay bright (>180), got ${unmixed}`,
+    );
+  }
+
+  // Full 2D image check with opaque dark body next to a white-contaminated metallic edge
+  // and an outer low-alpha white background pixel.
+  const w = 5;
+  const h = 3;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  const setPx = (x, y, r, g, b, alphaByte) => {
+    const i = (y * w + x) * 4;
+    rgba[i] = r;
+    rgba[i + 1] = g;
+    rgba[i + 2] = b;
+    rgba[i + 3] = alphaByte;
+  };
+  for (let y = 0; y < h; y++) {
+    setPx(0, y, 255, 255, 255, 0);
+    setPx(1, y, 255, 255, 255, 16); // low-alpha background sample
+    setPx(2, y, obs[0], obs[1], obs[2], Math.round(a * 255)); // metallic highlight edge
+    setPx(3, y, darkBody[0], darkBody[1], darkBody[2], 255); // opaque dark metal body
+    setPx(4, y, darkBody[0], darkBody[1], darkBody[2], 255);
+  }
+
+  unmixForeground(rgba, w, h, 0.85);
+
+  const edgeIdx = (1 * w + 2) * 4;
+  const edge = [rgba[edgeIdx], rgba[edgeIdx + 1], rgba[edgeIdx + 2], rgba[edgeIdx + 3]];
+  assert.ok(
+    edge[0] > 190 && edge[1] > 195 && edge[2] > 205,
+    `expected metallic highlight preserved bright, got ${edge}`,
+  );
+  assert.ok(
+    edge[0] < obs[0] && edge[1] < obs[1] && edge[2] < obs[2],
+    `expected white backdrop contamination reduced from ${obs}, got ${edge}`,
+  );
+  assert.equal(edge[3], Math.round(a * 255), "mid-high alpha must stay intact");
+});
+
+test("unmixForeground is symmetric across scan order and infers background when no low-alpha band exists", () => {
+  const F = [40, 120, 200];
+  const B = [250, 250, 250];
+  const mix = [
+    Math.round(0.5 * F[0] + 0.5 * B[0]),
+    Math.round(0.5 * F[1] + 0.5 * B[1]),
+    Math.round(0.5 * F[2] + 0.5 * B[2]),
+  ];
+
+  // Symmetric 5x1 strip: [transparent, edge, opaque, edge, transparent] (no low-alpha pixels)
+  const rgba = new Uint8ClampedArray([
+    0, 0, 0, 0,
+    mix[0], mix[1], mix[2], 128,
+    F[0], F[1], F[2], 255,
+    mix[0], mix[1], mix[2], 128,
+    0, 0, 0, 0,
+  ]);
+  applyDefringe(rgba, 5, 1, 1);
+
+  const left = Array.from(rgba.slice(4, 8));
+  const right = Array.from(rgba.slice(12, 16));
+  assert.deepEqual(left, right, "left and right symmetric edges must match");
+  for (let c = 0; c < 3; c++) {
+    assert.ok(
+      Math.abs(left[c] - F[c]) <= 4,
+      `inferred-bg unmix should recover F[${c}]=${F[c]}, got ${left[c]}`,
+    );
+  }
+  assert.deepEqual(Array.from(rgba.slice(0, 4)), [0, 0, 0, 0]);
+  assert.deepEqual(Array.from(rgba.slice(8, 12)), [...F, 255]);
+  assert.deepEqual(Array.from(rgba.slice(16, 20)), [0, 0, 0, 0]);
 });
