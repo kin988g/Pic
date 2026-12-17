@@ -43,8 +43,8 @@ def mask(page, photo):
     return alpha.point(lambda i: 255 if i >= 128 else 0, mode="1")
 
 
-def ocr(page, photo):
-    return page.evaluate("""async data => {
+def ocr(page, photo, oriented=False):
+    return page.evaluate("""async ([data,oriented]) => {
         const {setupOCR} = await import('/ocr.js')
         const img = new Image()
         img.src=data
@@ -59,10 +59,11 @@ def ocr(page, photo):
         ctx.drawImage(img,(1200-w)/2,(1200-h)/2,w,h)
         const panel=document.createElement('article')
         const tool=setupOCR(panel,()=>canvas,()=>{})
+        if(oriented)panel.querySelector('input[data-key=orientation]').checked=true
         await panel.querySelector('button').onclick()
         if(panel.textContent.includes('识别失败'))throw new Error('OCR failed')
         return tool.get().map(x=>x.label)
-    }""", encode(photo))
+    }""", [encode(photo), oriented])
 
 
 # Approximate polygons marked by hand on the original 256x256 source.
@@ -102,8 +103,12 @@ def run(page):
         print(f"Retained in {name} probe: {count(crop)/(crop.width*crop.height):.3f}")
 
     package = sample("box.png")
-    for angle,img in [("original",package), ("upright",package.transpose(Image.Transpose.ROTATE_270))]:
-        lines = ocr(page, img)
+    for angle, img in [
+        ("original", package),
+        ("upright", package.transpose(Image.Transpose.ROTATE_270)),
+        ("oriented", package),
+    ]:
+        lines = ocr(page, img, oriented=angle == "oriented")
         tokens = set(re.findall(r"[a-z0-9]+", " ".join(lines).lower()))
         found = [word for word in WORDS if word.lower() in tokens]
         print(angle, f"{len(found)}/{len(WORDS)} exact tokens:",found)
