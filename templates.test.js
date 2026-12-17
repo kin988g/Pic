@@ -83,6 +83,11 @@ test("builtin CIKR templates lock 1024 canvas, logo position and valid layers", 
     assert.equal(layers.length, built.layers.length);
     assert.ok(layers.some((l) => l.type === "shape" && l.color === "#ff7414"));
     assert.ok(layers.some((l) => l.type === "text" && l.align === "left" && l.weight === "900"));
+    if (tpl.id === "cikr-visual-dark") {
+      assert.deepEqual(built.defringe, { strength: 0.45, halo: 0.4 });
+    } else {
+      assert.deepEqual(built.defringe, { strength: 0, halo: 0 });
+    }
   }
   assert.equal(offsets.size, 1, "all CIKR templates must lock the exact same logo offset");
 });

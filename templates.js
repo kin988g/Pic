@@ -187,6 +187,7 @@ export const builtinTemplates = [
           blur: 0.35,
           offsetX: 0,
         },
+        defringe: { strength: 0, halo: 0 },
         layers: buildInfoTableLayers(),
       };
     },
@@ -220,6 +221,7 @@ export const builtinTemplates = [
           ...(base.shadow || {}),
           on: false,
         },
+        defringe: { strength: 0.45, halo: 0.4 },
         layers: [
           barLayer({
             x: ORANGE_BAR_X,
@@ -274,6 +276,7 @@ export const builtinTemplates = [
           blur: 0.35,
           offsetX: 0,
         },
+        defringe: { strength: 0, halo: 0 },
         layers: [
           barLayer({
             x: ORANGE_BAR_X,

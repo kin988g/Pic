@@ -1,5 +1,11 @@
 import { setupShadow, normalizeShadow, drawShadow } from "./shadow";
 import {
+  setupDefringe,
+  normalizeDefringe,
+  applyDefringe,
+  drawBacklight,
+} from "./defringe";
+import {
   setupEnhance,
   activeEnhance,
   normalizeEnhance,
@@ -249,6 +255,7 @@ const tone = setupEnhance($("enhance"), preview, () =>
   decodePhoto(current.files[idx]),
 );
 const shadow = setupShadow($("shadow"), preview);
+const defringe = setupDefringe($("defringe"), preview);
 const cleanup = setupCleanup(
   $("cleanup"),
   () => decodePhoto(current.files[idx]),
@@ -324,6 +331,7 @@ function capture() {
     hd: $("hd").checked,
     model: val("net"),
     shadow: shadow.get(),
+    defringe: defringe.get(),
     enhance: tone.get(),
     cleanup: cleanup.get(),
     logoData,
@@ -375,6 +383,7 @@ function normalize(data) {
     hd: data.hd === true,
     model: normalizeModel(data),
     shadow: normalizeShadow(data.shadow),
+    defringe: normalizeDefringe(data.defringe),
     enhance: normalizeEnhance(data.enhance),
     cleanup: normalizeCleanup(data.cleanup),
     ocr: normalizeOCR(data.ocr),
@@ -423,6 +432,7 @@ function populate(value) {
   tone.set(data.enhance);
   $("net").value = data.model;
   shadow.set(data.shadow);
+  defringe.set(data.defringe);
   cleanup.set(data.cleanup);
   updateLogo(data.logoData);
   drag.set(data.offset);
@@ -534,6 +544,11 @@ async function render(
       if (hasCleanup && d.mode !== "keep")
         applyCleanupAlpha(t, width, height, d.cleanup);
       if (d.mask.length) applyMask(t, cleanedSource, d.mask);
+      if (d.defringe.strength > 0) {
+        const pixels = t.getImageData(0, 0, width, height);
+        applyDefringe(pixels.data, width, height, d.defringe.strength);
+        t.putImageData(pixels, 0, 0);
+      }
       inspectPhoto(d.mode === "keep" && !d.mask.length ? undefined : temp);
       if (activeEnhance(d.enhance)) {
         const warning = enhance(t, d.enhance, cleanedSource);
@@ -542,6 +557,7 @@ async function render(
       return temp;
     }
     function composite(source, rect, crop = null) {
+      drawBacklight(ctx, rect, d.defringe.halo);
       const warning = drawShadow(ctx, source, crop, rect, d.shadow);
       if (warning) warnings.push(warning);
       if (crop) ctx.drawImage(source, ...crop, ...rect);
@@ -576,6 +592,7 @@ async function render(
         d.mask.length ||
         d.mode === "solid" ||
         activeEnhance(d.enhance) ||
+        d.defringe.strength > 0 ||
         (hasCleanup && d.mode !== "keep")
       ) {
         const temp = prepare(w, h);
