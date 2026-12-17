@@ -40,3 +40,19 @@ test("按优先级跳过缺失预设、禁用和无效条件", () => {
     presets[1],
   );
 });
+test("多条件组合的 AND / OR 与缺列保护", () => {
+  const p = {
+    data: { 分类: "轮胎" },
+    files: [{ name: "1.jpg" }, { name: "2.jpg" }],
+  };
+  const preset = { name: "轮胎主图" };
+  const rule = {
+    name: preset.name,
+    kind: "main",
+    parts: [{ kind: "field", field: "分类", value: "轮胎" }],
+  };
+  assert.equal(resolveRule([rule], [preset], p, 0), preset);
+  assert.equal(resolveRule([rule], [preset], p, 1), null);
+  assert.equal(resolveRule([{ ...rule, join: "any" }], [preset], p, 1), preset);
+  assert.equal(resolveRule([rule], [preset], { ...p, data: {} }, 0), null);
+});

@@ -13,7 +13,11 @@ export function parsePresets(text, normalize = (settings) => settings) {
     throw Error("预设格式错误");
   const names = new Set();
   return payload.presets.map((item) => {
-    if (!record(item) || typeof item.name !== "string" || !record(item.settings))
+    if (
+      !record(item) ||
+      typeof item.name !== "string" ||
+      !record(item.settings)
+    )
       throw Error("预设内容错误");
     const name = item.name.trim();
     if (!name || name.length > maxName || names.has(name))
@@ -42,19 +46,26 @@ export function setupPresets(container, capture, apply, onChange, normalize) {
     <span role="status" style="color:#59657b;overflow-wrap:anywhere"></span>`;
   const [name, file] = container.querySelectorAll("input");
   const select = container.querySelector("select");
-  const [save, use, remove, upload, download] = container.querySelectorAll("button");
-  const notify = (message) => container.querySelector("span").textContent = message;
-  let presets = [];
+  const [save, use, remove, upload, download] =
+    container.querySelectorAll("button");
+  const notify = (message) =>
+    (container.querySelector("span").textContent = message);
+  let presets = [],
+    projectMode = false;
   function refresh(selected) {
     select.replaceChildren();
     for (const item of presets) select.add(new Option(item.name, item.name));
     if (selected) select.value = selected;
     if (!presets.length) select.add(new Option("暂无预设", ""));
-    select.disabled = use.disabled = remove.disabled = download.disabled = !presets.length;
+    select.disabled =
+      use.disabled =
+      remove.disabled =
+      download.disabled =
+        !presets.length;
   }
   function persist(next, selected, message) {
     try {
-      localStorage.setItem(key, encode(next));
+      if (!projectMode) localStorage.setItem(key, encode(next));
     } catch {
       notify("未保存，请检查浏览器存储权限或剩余空间。");
       return;
@@ -98,7 +109,11 @@ export function setupPresets(container, capture, apply, onChange, normalize) {
   remove.onclick = () => {
     const title = select.value;
     if (!confirm(`删除预设「${title}」？引用此预设的规则将失效。`)) return;
-    persist(presets.filter((item) => item.name !== title), null, `已删除「${title}」`);
+    persist(
+      presets.filter((item) => item.name !== title),
+      null,
+      `已删除「${title}」`,
+    );
   };
   upload.onclick = () => file.click();
   file.onchange = async () => {
@@ -116,15 +131,29 @@ export function setupPresets(container, capture, apply, onChange, normalize) {
     const existing = new Set(presets.map((item) => item.name));
     const fresh = incoming.filter((item) => !existing.has(item.name));
     if (!fresh.length) return notify("没有新预设，已跳过同名项。");
-    persist([...presets, ...fresh], fresh[0].name,
-      `已导入 ${fresh.length} 项，跳过 ${incoming.length - fresh.length} 个同名项。`);
+    persist(
+      [...presets, ...fresh],
+      fresh[0].name,
+      `已导入 ${fresh.length} 项，跳过 ${incoming.length - fresh.length} 个同名项。`,
+    );
   };
   download.onclick = () => {
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([encode(presets)], { type: "application/json" }));
+    a.href = URL.createObjectURL(
+      new Blob([encode(presets)], { type: "application/json" }),
+    );
     a.download = "Pic-Studio-presets.json";
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 60000);
   };
-  return () => presets.slice();
+  const read = () => presets.slice();
+  read.set = (items) => {
+    projectMode = true;
+    presets = items;
+    save.disabled = upload.disabled = false;
+    name.value = "";
+    refresh();
+    notify("正在编辑此项目内的预设，可导出供其他项目使用。");
+  };
+  return read;
 }

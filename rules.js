@@ -7,7 +7,7 @@ const conditions = {
   field: "商品字段等于",
 };
 
-function valid(rule) {
+function validPart(rule) {
   if (
     !rule ||
     !Object.hasOwn(conditions, rule.kind) ||
@@ -25,7 +25,15 @@ function valid(rule) {
   return rule.kind !== "index" || /^[1-9]\d*$/.test(rule.value);
 }
 
-function matches(rule, p, i) {
+function valid(rule) {
+  return (
+    validPart(rule) &&
+    (!rule.parts ||
+      (Array.isArray(rule.parts) &&
+        rule.parts.every((part) => validPart({ ...part, name: rule.name }))))
+  );
+}
+function matchesPart(rule, p, i) {
   switch (rule.kind) {
     case "main":
       return i === 0;
@@ -45,6 +53,12 @@ function matches(rule, p, i) {
   }
 }
 
+function matches(rule, p, i) {
+  const parts = [rule, ...(rule.parts || [])];
+  return rule.join === "any"
+    ? parts.some((part) => matchesPart(part, p, i))
+    : parts.every((part) => matchesPart(part, p, i));
+}
 export function resolveRule(rules, presets, p, i) {
   for (const rule of rules) {
     if (!valid(rule) || rule.disabled || !matches(rule, p, i)) continue;
@@ -62,19 +76,65 @@ export function setupRules(container, getPresets, refresh) {
     <label>条件<select aria-label="规则条件"></select></label>
     <input placeholder="Excel 列名，如 分类" aria-label="商品字段">
     <input aria-label="条件值">
+    <div data-parts></div>
+    <label>组合方式<select aria-label="组合方式"><option value="all">全部满足 AND</option><option value="any">任一满足 OR</option></select></label>
+    <button type="button">＋ 追加条件</button>
     <label>预设<select aria-label="目标预设"></select></label>
     <button type="button">＋ 添加规则</button>
     <small role="status" hidden></small>`;
-  const [kind, target] = container.querySelectorAll("select");
+  const [kind, join, target] = container.querySelectorAll("select");
   const [field, value] = container.querySelectorAll("input");
   const list = container.querySelector("[data-list]");
-  const add = container.querySelector("button");
+  const [more, add] = container.querySelectorAll("button");
+  const parts = container.querySelector("[data-parts]");
+  const pending = [];
+  function describe(part) {
+    return (
+      (part.kind === "field" ? part.field + " = " : conditions[part.kind]) +
+      (part.value || "")
+    );
+  }
+  function part() {
+    return {
+      kind: kind.value,
+      field: field.hidden ? "" : field.value.trim(),
+      value: value.value.trim(),
+    };
+  }
+  function listParts() {
+    parts.hidden = !pending.length;
+    parts.replaceChildren(
+      ...pending.map((p, i) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.textContent = describe(p) + " ×";
+        b.onclick = () => {
+          pending.splice(i, 1);
+          listParts();
+        };
+        return b;
+      }),
+    );
+  }
+  listParts();
+  more.onclick = () => {
+    const condition = part();
+    if (!validPart({ ...condition, name: "test" }))
+      return warn("请填写当前条件");
+    pending.push(condition);
+    listParts();
+    warn("请继续填写下一项条件，再添加规则。");
+    kind.value = "secondary";
+    kind.onchange();
+  };
+
   const notice = container.querySelector("[role=status]");
   function warn(message) {
     notice.textContent = message;
     notice.hidden = !message;
   }
-  let rules = [];
+  let rules = [],
+    projectMode = false;
   try {
     const saved = JSON.parse(localStorage.getItem(key) || "[]");
     rules = saved.filter(valid);
@@ -99,7 +159,7 @@ export function setupRules(container, getPresets, refresh) {
   kind.onchange();
   function save() {
     try {
-      localStorage.setItem(key, JSON.stringify(rules));
+      if (!projectMode) localStorage.setItem(key, JSON.stringify(rules));
       warn("");
     } catch {
       warn("本地存储不可用，规则仅在本次会话生效。");
@@ -109,13 +169,15 @@ export function setupRules(container, getPresets, refresh) {
   }
   add.onclick = () => {
     const rule = {
-      kind: kind.value,
-      field: field.hidden ? "" : field.value.trim(),
-      value: value.value.trim(),
+      ...part(),
+      parts: pending.slice(),
+      join: join.value,
       name: target.value,
     };
     if (!valid(rule)) return warn("请填写条件，序号须为正整数。");
     rules.push(rule);
+    pending.length = 0;
+    listParts();
     save();
   };
   function update() {
@@ -141,9 +203,12 @@ export function setupRules(container, getPresets, refresh) {
       };
       const text = document.createElement("span");
       text.style.cssText = "flex:1;overflow-wrap:anywhere";
-      const condition =
-        rule.kind === "field" ? rule.field + " = " : conditions[rule.kind];
-      text.textContent = condition + (rule.value || "") + " → " + rule.name;
+      text.textContent =
+        [...(rule.parts || []), rule]
+          .map(describe)
+          .join(rule.join === "any" ? " 或 " : " 且 ") +
+        " → " +
+        rule.name;
       if (!presets.some((p) => p.name === rule.name)) {
         text.textContent += "（预设缺失，已跳过）";
         text.style.color = "#ae531b";
@@ -170,5 +235,16 @@ export function setupRules(container, getPresets, refresh) {
     });
   }
   update();
-  return { update, resolve: (p, i) => resolveRule(rules, getPresets(), p, i) };
+  return {
+    update,
+    get: () => structuredClone(rules),
+    set(value) {
+      rules = value.filter(valid);
+      projectMode = true;
+      pending.length = 0;
+      listParts();
+      update();
+    },
+    resolve: (p, i) => resolveRule(rules, getPresets(), p, i),
+  };
 }
