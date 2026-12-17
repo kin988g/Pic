@@ -1,3 +1,4 @@
+import { refineEdges } from "./edge.js";
 import * as ort from "onnxruntime-web/wasm";
 import runtime from "./node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.mjs?url";
 import wasm from "./node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm?url";
@@ -47,10 +48,11 @@ async function predict(rgba) {
 
 // Serialize preview and batch requests on a single CPU session.
 let queue = Promise.resolve();
-self.onmessage = ({ data: { id, rgba } }) => {
+self.onmessage = ({ data }) => {
+  const { id, rgba } = data;
   queue = queue.then(async () => {
     try {
-      const alpha = await predict(rgba);
+      const alpha = data.matte ? refineEdges(data) : await predict(rgba);
       self.postMessage({ id, alpha }, [alpha.buffer]);
     } catch (e) {
       self.postMessage({ id, error: e.message });
