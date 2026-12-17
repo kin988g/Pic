@@ -664,6 +664,25 @@ body:has(#welcome:not([hidden])) header :is(#gallery, #scope, #save) {
   padding: 6px 9px;
   font-size: 12px;
 }
+#cleanup .cleanup-auto {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  background: #f6f8fc;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+#cleanup .cleanup-auto label {
+  font-size: 12px;
+  color: #20283a;
+  white-space: normal;
+  gap: 6px;
+  cursor: pointer;
+}
+#cleanup .cleanup-auto input[type="text"] {
+  font-size: 12px;
+  padding: 6px 8px;
+}
 #cleanup .cleanup-crop {
   padding: 8px 0 0;
   border-top: 1px solid var(--line);
