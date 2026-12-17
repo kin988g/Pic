@@ -123,6 +123,7 @@ if __name__ == "__main__":
         browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
         page = browser.new_page()
         page.goto(os.getenv("PIC_URL", "http://localhost:5173"))
+        page.click("#example")
         page.wait_for_selector("#strip img")
         run(page)
         browser.close()

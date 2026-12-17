@@ -80,7 +80,12 @@ const message = (e) =>
     ? "浏览器空间不足，请备份当前项目并清理旧项目。"
     : e.message || "保存失败，请检查浏览器的存储权限。";
 
-export function setupProjects(container, capture, restore) {
+export function setupProjects(
+  container,
+  capture,
+  restore,
+  hasProject = () => true,
+) {
   const button = document.createElement("button");
   button.className = "pic-project-open";
   button.innerHTML = "项目 <span></span>";
@@ -246,6 +251,7 @@ export function setupProjects(container, capture, restore) {
     }
   }
   button.onclick = () => {
+    save.disabled = backup.disabled = name.disabled = !hasProject();
     name.value = active?.name || "";
     modal.showModal();
     act(async () => {

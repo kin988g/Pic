@@ -582,3 +582,45 @@ textarea {
     flex-wrap: wrap;
   }
 }
+body:has(#welcome:not([hidden])) header :is(#gallery, #scope, #save) {
+  display: none;
+}
+#welcome {
+  display: grid;
+  place-items: center;
+  min-height: calc(100svh - 80px);
+  padding: 20px;
+  background: #f5f7fc;
+}
+#welcome > div {
+  width: min(100%, 540px);
+  min-width: 0;
+  text-align: center;
+  background: white;
+  padding: clamp(20px, 5vw, 56px);
+  border: 1px solid var(--line);
+  border-radius: 20px;
+}
+#welcome h1 {
+  margin: 20px 0 0;
+  font-size: 28px;
+}
+#welcome p {
+  color: #57647c;
+  line-height: 1.7;
+  margin: 12px 0 24px;
+}
+#welcome button {
+  justify-content: center;
+  width: 100%;
+  padding: 13px;
+}
+#welcome #example {
+  border: none;
+  color: #57647c;
+  margin-top: 8px;
+}
+#welcome #photoError {
+  color: #b32828;
+  margin: 0;
+}

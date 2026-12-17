@@ -8,7 +8,7 @@
   <header>
     <b><i data-lucide="layers"></i> Pic Studio</b>
     <div id="projects"></div>
-    <small id="status">示例项目</small
+    <small id="status">等待导入</small
     ><button id="open"><i data-lucide="import"></i>导入素材</button
     ><button id="gallery"><i data-lucide="layout-grid"></i>批量审核</button
     ><select id="scope" aria-label="导出范围">
@@ -18,7 +18,26 @@
       <i data-lucide="download"></i>批量导出
     </button>
   </header>
-  <main>
+  <section id="welcome">
+    <div>
+      <small>商品实拍 · 本地处理</small>
+      <h1>从产品照片开始</h1>
+      <p>选几张照片试效果，或用 Excel 匹配整批商品。</p>
+      <button class="blue" id="pick">选择实拍照片</button>
+      <input
+        hidden
+        multiple
+        type="file"
+        id="photos"
+        accept=".jpg,.jpeg,.png,.webp"
+      />
+      <p>支持 JPG、PNG、WebP。每张照片单独成款，文件名作为临时 SKU。</p>
+      <button id="catalog">导入 Excel 和图片文件夹</button>
+      <button id="example">体验积木插画示例</button>
+      <p role="alert" id="photoError"></p>
+    </div>
+  </section>
+  <main hidden>
     <aside>
       <h3>商品列表 <small id="count"></small></h3>
       <input id="search" placeholder="搜索商品名称、SKU、货号" /><button
@@ -198,6 +217,7 @@
     <h2 id="heading"></h2>
     <div id="report"></div>
     <div id="form">
+      <button type="button" id="quick">仅导入照片 · 每张单独成款</button>
       <p>自动识别前 20 行中的中英文表头。编号建议用文本格式以保留前导零。</p>
       <input type="file" id="excel" accept=".xlsx" />
       <p>

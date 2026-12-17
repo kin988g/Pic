@@ -13,6 +13,7 @@ with sync_playwright() as pw:
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.goto(os.getenv("PIC_URL", "http://localhost:5181"))
     page.set_default_timeout(15000)
+    page.click("#example")
     page.wait_for_selector("#strip img")
     assert not page.is_visible("#singleBar")
     page.click("#gallery")

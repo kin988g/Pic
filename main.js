@@ -657,6 +657,7 @@ function restoreSession({ products: rows, state }) {
     if (value) overrides.set(file, value);
     if (status !== "pending") statuses.set(file, status);
   }
+  openEditor();
   products = rows;
   current = products[0];
   idx = 0;
@@ -681,7 +682,12 @@ const history = setupHistory(capture, populate, () => {
   if (!draft) invalidateDefaults();
   preview();
 });
-projects = setupProjects($("projects"), session, restoreSession);
+projects = setupProjects(
+  $("projects"),
+  session,
+  restoreSession,
+  () => $("welcome").hidden,
+);
 $("scope").onchange = () => projects.changed();
 function surface(img, w, h, d) {
   const c = document.createElement("canvas");
@@ -840,35 +846,88 @@ function show(title, text = "", form = false) {
 }
 $("open").onclick = () => show("导入素材", "", true);
 $("issues").onclick = () => show("导入异常", errors.join("\n"));
-$("run").onclick = async () => {
-  const run = $("run");
-  $("excel").disabled = $("folder").disabled = $("advanced").disabled = true;
-  run.disabled = true;
-
+function openEditor() {
+  $("welcome").hidden = true;
+  document.querySelector("main").hidden = false;
+}
+$("example").onclick = () => {
+  openEditor();
+  $("status").textContent = "示例项目";
+  list();
+  fields();
+  preview();
+};
+$("catalog").onclick = $("open").onclick;
+$("pick").onclick = $("quick").onclick = () => $("photos").click();
+$("photos").onchange = () => {
+  const files = Array.from($("photos").files);
+  $("photos").value = "";
+  if (files.length) importBatch(files);
+};
+$("run").onclick = () => importBatch();
+async function importBatch(photos) {
+  const quick = !!photos;
+  const inDialog = dialog.open;
+  const report = inDialog ? $("report") : $("photoError");
+  report.textContent = "";
+  const run = quick ? $(inDialog ? "quick" : "pick") : $("run");
+  const label = run.textContent;
+  const controls = [
+    "excel",
+    "folder",
+    "advanced",
+    "run",
+    "quick",
+    "pick",
+    "catalog",
+    "example",
+    "open",
+  ];
+  controls.forEach((id) => ($(id).disabled = true));
+  $("projects").inert = true;
   try {
-    if (!$("excel").files.length || !$("folder").files.length)
-      throw Error("请选择 Excel 和图片目录");
-    const sheet = $("excel").files[0];
-    const rows = await read(sheet);
-    if (!dialog.open) return;
-    const result = await importProducts(
-      rows,
-      Array.from($("folder").files),
-      $("advanced").checked,
-    );
-    if (!result || !dialog.open) return;
-    if (!result.products.length)
-      throw Error("没有可用匹配\n" + result.errors.join("\n"));
-    $("edit").checked = false;
+    let result, name;
+    if (quick) {
+      const used = new Set();
+      const rows = photos.map((file) => {
+        if (!/\.(jpe?g|png|webp)$/i.test(file.name))
+          throw Error("请先将 HEIC 等格式转为 JPG、PNG 或 WebP。");
+        const stem = file.name.replace(/\.[^.]+$/, "").trim() || "Photo";
+        let sku = stem,
+          n = 2;
+        while (used.has(sku.toLowerCase())) sku = stem + "-" + n++;
+        used.add(sku.toLowerCase());
+        return { data: { SKU: sku, 商品名称: stem, 货号: sku }, files: [file] };
+      });
+      result = { products: rows, errors: [] };
+      name = "实拍 · " + rows[0].data.SKU;
+    } else {
+      if (!$("excel").files.length || !$("folder").files.length)
+        throw Error("请选择 Excel 和图片目录");
+      const sheet = $("excel").files[0];
+      const rows = await read(sheet);
+      if (!dialog.open) return;
+      result = await importProducts(
+        rows,
+        Array.from($("folder").files),
+        $("advanced").checked,
+      );
+      if (!result || !dialog.open) return;
+      if (!result.products.length)
+        throw Error("没有可用匹配\n" + result.errors.join("\n"));
+      name = sheet.name.replace(/\.xlsx$/i, "");
+    }
     if (
       overrides.size &&
       !confirm("导入新素材会清除本批次的单图设置，继续吗？")
     )
       return;
     await detachFiles(result.products, (n, total) => {
-      if (!dialog.open) throw Error("已取消");
+      if (inDialog && !dialog.open) throw Error("已取消");
       if (n % 20 === 0) run.textContent = "复制图片 " + n + "/" + total;
     });
+    openEditor();
+    $("edit").checked = false;
     original = false;
     $("compare").textContent = "查看原图";
     overrides.clear();
@@ -881,21 +940,21 @@ $("run").onclick = async () => {
     idx = 0;
     $("search").value = "";
     $("status").textContent =
-      products.reduce((n, p) => n + p.files.length, 0) + " 张已匹配";
-    projects.newProject(sheet.name.replace(/\.xlsx$/i, ""));
+      products.reduce((n, p) => n + p.files.length, 0) +
+      (quick ? " 张已导入" : " 张已匹配");
+    projects.newProject(name);
     dialog.close();
     list();
     fields();
     preview();
   } catch (e) {
-    $("report").textContent = e.message;
+    report.textContent = e.message;
   } finally {
-    $("excel").disabled = $("folder").disabled = $("advanced").disabled = false;
-    run.disabled = false;
-    run.textContent = "导入并匹配";
+    controls.forEach((id) => ($(id).disabled = false));
+    $("projects").inert = false;
+    run.textContent = label;
   }
-};
-
+}
 $("gallery").onclick = () => {
   const gallery = openGallery({
     items: batch(),
@@ -955,7 +1014,4 @@ $("save").onclick = async () => {
     show("导出失败", e.message);
   }
 };
-list();
-fields();
 colors();
-preview();
