@@ -1,0 +1,142 @@
+// Each control is saved as a number, never a DOM string. Old presets are neutral.
+const controls = [
+  ["exposure", "曝光", 2, 0.05],
+  ["temperature", "色温", 100, 1],
+  ["tint", "色调", 100, 1],
+  ["contrast", "对比度", 100, 1],
+  ["shadows", "暗部", 100, 1],
+];
+const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+
+export function normalizeEnhance(value) {
+  const result = { auto: value?.auto === true };
+  for (const [key, , max, step] of controls) {
+    const v = value?.[key];
+    result[key] = Number.isFinite(v)
+      ? Math.round(clamp(v, -max, max) * (1 / step)) / (1 / step) || 0
+      : 0;
+  }
+  return result;
+}
+
+export function activeEnhance(settings) {
+  return Object.values(normalizeEnhance(settings)).some(Boolean);
+}
+
+// Estimate only a small positive correction from the visible upper midtones.
+// A brightly colored toy is a poor gray card, so auto never infers white balance.
+function fillLight(data, width, height) {
+  const histogram = new Uint32Array(256);
+  const stride = Math.max(1, Math.floor(Math.sqrt((width * height) / 65536)));
+  let samples = 0;
+  for (let y = 0; y < height; y += stride) {
+    for (let x = 0; x < width; x += stride) {
+      const i = (y * width + x) * 4;
+      if (data[i + 3] < 128) continue;
+      const peak = Math.max(data[i], data[i + 1], data[i + 2]);
+      histogram[peak]++;
+      samples++;
+    }
+  }
+  if (!samples) return 0;
+  let target = samples * 0.85;
+  for (let i = 0; i < 256; i++) {
+    target -= histogram[i];
+    if (target <= 0) return clamp((170 - i) / 180, 0, 0.35);
+  }
+  return 0;
+}
+
+function linear(x) {
+  return x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+}
+
+function srgb(x) {
+  return x <= 0.0031308 ? x * 12.92 : 1.055 * x ** (1 / 2.4) - 0.055;
+}
+
+// A lookup table keeps the expensive sRGB operations independent of photo size.
+// A smooth shoulder allows extra exposure without hard clipping bright details.
+function toneCurve(settings, gain) {
+  const table = new Uint8ClampedArray(256);
+  for (let i = 0; i < 256; i++) {
+    let v = linear(i / 255) * gain;
+    if (gain > 1 && v > 0.65) {
+      const t = (v - 0.65) / (gain - 0.65);
+      v = 0.65 + (v - 0.65) / (1 + (t * (gain - 1)) / 0.35);
+    }
+    v = srgb(v);
+    v += (settings.shadows / 100) * 0.92 * v * (1 - v) ** 3;
+    v += (settings.contrast / 100) * 0.85 * v * (1 - v) * (2 * v - 1);
+    table[i] = v * 255;
+  }
+  return table;
+}
+
+export function enhance(ctx, settings) {
+  if (!activeEnhance(settings)) return;
+  const cfg = normalizeEnhance(settings);
+  const { width, height } = ctx.canvas;
+  if (!width || !height) return;
+  const image = ctx.getImageData(0, 0, width, height);
+  const { data } = image;
+  const ev = cfg.exposure + (cfg.auto ? fillLight(data, width, height) : 0);
+  const warmth = cfg.temperature * 0.004;
+  const tint = cfg.tint * 0.002;
+  const r = toneCurve(cfg, 2 ** (ev + warmth + tint));
+  const g = toneCurve(cfg, 2 ** (ev - tint));
+  const b = toneCurve(cfg, 2 ** (ev - warmth + tint));
+  for (let i = 0; i < data.length; i += 4) {
+    if (!data[i + 3]) continue;
+    data[i] = r[data[i]];
+    data[i + 1] = g[data[i + 1]];
+    data[i + 2] = b[data[i + 2]];
+  }
+  ctx.putImageData(image, 0, 0);
+}
+
+export function setupEnhance(container, onChange) {
+  container.innerHTML = `<details><summary>照片精修 <small></small></summary>
+    <article>
+    <label><input type="checkbox">自动补光</label>
+    ${controls.map(([key, label, max, step]) => `<label>${label}<input type="range" aria-label="${label}" data-tone="${key}" min="${-max}" max="${max}" step="${step}" value="0"><output style="min-width:5em;text-align:right;font-variant-numeric:tabular-nums"></output></label>`).join("")}
+    <small>自动补光按每张照片单独计算，最多增加 0.35 EV。白平衡可用色温（冷到暖）和色调（绿到洋红）微调。</small>
+    <button type="button">重置精修</button>
+    </article></details>`;
+  const auto = container.querySelector("input");
+  const sliders = [...container.querySelectorAll("[data-tone]")];
+  const summary = container.querySelector("summary small");
+  const reset = container.querySelector("button");
+  function get() {
+    const result = { auto: auto.checked };
+    for (const input of sliders)
+      result[input.dataset.tone] = input.valueAsNumber;
+    return normalizeEnhance(result);
+  }
+  function sync() {
+    for (const input of sliders) {
+      input.nextElementSibling.value =
+        (input.valueAsNumber > 0 ? "+" : "") +
+        input.value +
+        (input.dataset.tone === "exposure" ? " EV" : "");
+    }
+    reset.disabled = !activeEnhance(get());
+    summary.textContent = reset.disabled ? "未调整" : "已启用";
+  }
+  function set(settings) {
+    const state = normalizeEnhance(settings);
+    auto.checked = state.auto;
+    for (const input of sliders) input.value = state[input.dataset.tone];
+    sync();
+  }
+  container.querySelector("details").oninput = () => {
+    sync();
+    onChange();
+  };
+  reset.onclick = () => {
+    set();
+    onChange();
+  };
+  set();
+  return { get, set };
+}
