@@ -126,7 +126,13 @@ self.onmessage = ({ data }) => {
       const { alpha, device } = await predict(data);
       self.postMessage({ id: data.id, alpha, device }, [alpha.buffer]);
     } catch (e) {
-      self.postMessage({ id: data.id, error: e.message });
+      const message =
+        e instanceof Error && e.message
+          ? e.message
+          : typeof e === "number"
+            ? "ONNX WASM 推理异常（FP16 权重需要支持 shader-f16 的 WebGPU；纯 CPU 环境请改用 IS-Net / FP32 权重）"
+            : String(e || "抠图推理失败");
+      self.postMessage({ id: data.id, error: message });
     }
   });
 };

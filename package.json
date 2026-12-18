@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "vite build",
     "predev": "node prepare-ocr.js",
-    "prebuild": "node prepare-ocr.js"
+    "prebuild": "node prepare-ocr.js",
+    "models:download": "node scripts/download-models.mjs"
   },
   "repository": {
     "type": "git",
