@@ -10,13 +10,14 @@ import {
   invokeBridgeTask,
 } from "./ai-bridge.js";
 
-const VALID_PRESETS = new Set(["off", "dark-rim", "studio-soft", "sculpt"]);
+const VALID_PRESETS = new Set(["off", "dark-rim", "studio-soft", "metallic", "sculpt"]);
 
 export const RELIGHT_PRESETS = Object.freeze({
   off: { strength: 0, angle: -45, rim: 0, wrap: 0 },
-  "dark-rim": { strength: 42, angle: -42, rim: 58, wrap: 30 },
-  "studio-soft": { strength: 30, angle: -50, rim: 18, wrap: 24 },
-  sculpt: { strength: 55, angle: -35, rim: 36, wrap: 18 },
+  "dark-rim": { strength: 38, angle: -42, rim: 54, wrap: 22 },
+  "studio-soft": { strength: 26, angle: -48, rim: 16, wrap: 16 },
+  metallic: { strength: 48, angle: -40, rim: 56, wrap: 20 },
+  sculpt: { strength: 52, angle: -35, rim: 36, wrap: 18 },
 });
 
 export const DEFAULT_RELIGHT = Object.freeze({
@@ -227,11 +228,18 @@ export function applyRelight(
   const envB = clamp(Number(envColor?.[2]) || 0, 0, 255);
   const envLum = (0.299 * envR + 0.587 * envG + 0.114 * envB) / 255;
   const isDarkEnv = envLum < 0.38;
+  const isMetallic = cfg.preset === "metallic";
+  // Exact front-facing neutral diffuse center so flat product bodies keep stable
+  // albedo without globally brightening dark anodized hardware.
+  const diffuseCenter = (lz + 0.4) / 1.4;
 
-  // Cool-white crisp studio rim tint on dark backdrops; subtle soft key tint on light backdrops
-  const rimColorR = isDarkEnv ? 226 : 255;
-  const rimColorG = isDarkEnv ? 236 : 252;
-  const rimColorB = isDarkEnv ? 250 : 246;
+  // Cool-white crisp studio rim tint on dark backdrops; neutral crisp tint for metallic
+  const rimColorR = isDarkEnv ? 226 : isMetallic ? 244 : 255;
+  const rimColorG = isDarkEnv ? 236 : isMetallic ? 248 : 252;
+  const rimColorB = isDarkEnv ? 250 : isMetallic ? 255 : 246;
+  const specPow = isMetallic ? 22 : 16;
+  const specGain = isMetallic ? 30 : 22;
+  const maxWrapAlpha = envLum > 0.65 ? 0.16 : 0.26;
 
   for (let y = minY; y <= maxY; y++) {
     const row = y * w;
@@ -286,9 +294,9 @@ export function applyRelight(
       // A. Hue-preserving directional studio key + soft specular sculpt
       if (strength > 0) {
         const ndl = nx * lx + ny * ly + nz * lz;
-        // Wrapped diffuse centered around 0.62 so lighting sculpts without globally darkening
+        // Wrapped diffuse centered on neutral front-facing plane to preserve dark albedo
         const diffuse = clamp((ndl + 0.4) / 1.4, 0, 1);
-        const shadeDelta = (diffuse - 0.62) * 0.44 * strength;
+        const shadeDelta = (diffuse - diffuseCenter) * 0.46 * strength;
 
         // Soft-knee gain protects highlights from hard clipping and preserves hue
         const gain = 1 + shadeDelta;
@@ -307,7 +315,8 @@ export function applyRelight(
 
         // Subtle Blinn-Phong studio specular highlight on lit relief/bevel
         const ndh = Math.max(0, nx * hx + ny * hy + nz * hz);
-        const spec = Math.pow(ndh, 16) * 24 * strength * (0.35 + 0.65 * bevelFactor);
+        const spec =
+          Math.pow(ndh, specPow) * specGain * strength * (0.25 + 0.75 * bevelFactor);
         if (spec > 0.2) {
           const rolloff = 1 - Math.max(r, g, b) / 280;
           const add = spec * Math.max(0.15, rolloff);
@@ -340,7 +349,7 @@ export function applyRelight(
       // C. Subtle Environment Light Wrap in outer 2..8px silhouette edge
       if (wrapAmt > 0 && d <= wrapWidth) {
         const wrapBand = 1 - smoothstep(0, wrapWidth, d);
-        const wrapAlpha = clamp(wrapBand * wrapAmt * 0.28, 0, 0.28);
+        const wrapAlpha = clamp(wrapBand * wrapAmt * maxWrapAlpha, 0, maxWrapAlpha);
         if (wrapAlpha > 0.002) {
           r = r * (1 - wrapAlpha) + envR * wrapAlpha;
           g = g * (1 - wrapAlpha) + envG * wrapAlpha;
@@ -459,6 +468,7 @@ export function setupRelight(container, refresh) {
         <option value="off">关闭（保持原光）</option>
         <option value="dark-rim">深底金属轮廓光（推荐深底）</option>
         <option value="studio-soft">浅底柔棚光（推荐浅灰/白底）</option>
+        <option value="metallic">金属质感反射光（推荐CNC/阳极黑）</option>
         <option value="sculpt">强立体塑形光</option>
       </select></label>
       <div class="relight-fields" hidden>
@@ -484,6 +494,7 @@ export function setupRelight(container, refresh) {
     off: "未启用",
     "dark-rim": "深底轮廓光",
     "studio-soft": "浅底柔棚光",
+    metallic: "金属反射光",
     sculpt: "立体塑形",
   };
 

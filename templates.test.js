@@ -85,8 +85,10 @@ test("builtin CIKR templates lock 1024 canvas, logo position and valid layers", 
     assert.ok(layers.some((l) => l.type === "shape" && l.color === "#ff7414"));
     assert.ok(layers.some((l) => l.type === "text" && l.align === "left" && l.weight === "900"));
     if (tpl.id === "cikr-visual-dark") {
-      assert.deepEqual(built.defringe, { strength: 0.45, halo: 0.4 });
+      assert.deepEqual(built.defringe, { strength: 0.68, halo: 0.38 });
       assert.equal(built.relight.preset, "dark-rim");
+      assert.equal(built.relight.strength, 38);
+      assert.equal(built.relight.rim, 52);
       assert.deepEqual(built.shadow, {
         enabled: true,
         mode: "ground",
@@ -96,7 +98,9 @@ test("builtin CIKR templates lock 1024 canvas, logo position and valid layers", 
         elevation: 16,
       });
     } else {
-      assert.deepEqual(built.defringe, { strength: 0, halo: 0 });
+      assert.deepEqual(built.defringe, { strength: 0.25, halo: 0 });
+      assert.equal(built.relight.preset, "studio-soft");
+      assert.equal(built.relight.strength, 24);
       assert.deepEqual(built.shadow, {
         enabled: true,
         mode: "ground",
