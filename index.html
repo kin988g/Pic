@@ -110,14 +110,13 @@
         <summary>本地抠图模型</summary>
         <div class="model-group">
           <div class="model-group-head">
-            <strong>可商用模型（IS-Net / BiRefNet 本地载入）</strong>
+            <strong>可商用高精度模型（BEN2 / BiRefNet / IS-Net 本地载入）</strong>
             <span class="license-badge commercial">[可商用]</span>
           </div>
           <small
-            >支持从本机载入 1024px 可商用 ONNX
-            权重：IS-Net（isnet-general-use.onnx，Apache-2.0）或
-            BiRefNet-lite（birefnet*.onnx，MIT），载入后保存在当前浏览器并支持
-            WebGPU 加速；亦可载入 rembg v0.0.0 的
+            >支持从本机载入 1024px 可商用 ONNX 权重，自动适配输入尺寸与 WebGPU
+            加速：推荐 BEN2（ben2*.onnx，MIT，复杂反光/半透明边缘最强）、BiRefNet-lite（birefnet*.onnx，MIT）或
+            IS-Net（isnet-general-use.onnx，Apache-2.0），载入后持久保存在浏览器；亦可载入
             u2net.onnx（Apache-2.0，仅当前页面有效）。</small
           >
           <input
@@ -188,6 +187,9 @@
                 </option>
                 <option value="birefnet">
                   BiRefNet-lite 高精度（MIT 可商用）
+                </option>
+                <option value="ben2">
+                  BEN2 复杂边缘/半透明高精度（MIT 可商用）
                 </option>
                 <option value="rmbg">RMBG-1.4 高精度（仅限非商用）</option>
               </select></label

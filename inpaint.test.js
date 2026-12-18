@@ -7,6 +7,12 @@ import {
   featherBlendPatch,
 } from "./inpaint.js";
 import { modelManager } from "./onnx-pool.js";
+import {
+  cropRgba,
+  decodeInpaintTensor,
+  padRgbaAndMaskToAlign,
+  resolveInpaintModelSpec,
+} from "./inpaint-codec.js";
 
 test("inpaintDiffusion reconstructs horizontal gradient hole smoothly and keeps mask===0 pixels 100% bit-exact", () => {
   const w = 64;
@@ -330,4 +336,65 @@ test("inpaintDiffusion multi-scale pyramid removes large 60x40 hole on grainy gr
   }
   assert.ok(mae / cnt < 3.5, `expected large-hole MAE < 3.5, got ${(mae / cnt).toFixed(2)}`);
   assert.ok(maxJump < 16, `expected no medial-axis cliff (<16), got maxJump=${maxJump}`);
+});
+
+test("inpaint-codec detects LaMa/MI-GAN specs, pads dynamic ROIs to multiple of 8, and decodes [-1,1]/[0,1]/uint8 tensors", () => {
+  const miganSpec = resolveInpaintModelSpec({
+    inputNames: ["image", "mask"],
+    outputNames: ["result"],
+    inputMetadata: {
+      image: { type: "uint8", shape: [1, 3, 512, 512] },
+      mask: { type: "uint8", shape: [1, 1, 512, 512] },
+    },
+  });
+  assert.equal(miganSpec.isUint8, true);
+  assert.equal(miganSpec.invertMask, true);
+  assert.equal(miganSpec.fixedWidth, 512);
+  assert.equal(miganSpec.fixedHeight, 512);
+
+  const lamaDynamic = resolveInpaintModelSpec({
+    inputNames: ["image", "mask"],
+    outputNames: ["output"],
+    inputMetadata: {
+      image: { type: "float32", shape: [1, 3, "H", "W"] },
+      mask: { type: "float32", shape: [1, 1, "H", "W"] },
+    },
+  });
+  assert.equal(lamaDynamic.isUint8, false);
+  assert.equal(lamaDynamic.fixedWidth, null);
+  assert.equal(lamaDynamic.fixedHeight, null);
+
+  // Pad 13x11 ROI -> 16x16 with edge replication and zero-padded mask, then crop back bit-exact
+  const w = 13;
+  const h = 11;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  const mask = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      rgba[i] = x * 15;
+      rgba[i + 1] = y * 20;
+      rgba[i + 2] = 99;
+      rgba[i + 3] = 255;
+      if (x === w - 1 && y === h - 1) mask[y * w + x] = 1;
+    }
+  }
+  const padded = padRgbaAndMaskToAlign(rgba, mask, w, h, 8);
+  assert.equal(padded.pw, 16);
+  assert.equal(padded.ph, 16);
+  // Bottom-right padded pixel replicates (12, 10) color, while mask stays 0 outside valid region
+  const padCorner = (15 * 16 + 15) * 4;
+  assert.equal(padded.rgba[padCorner], 12 * 15);
+  assert.equal(padded.rgba[padCorner + 1], 10 * 20);
+  assert.equal(padded.mask[15 * 16 + 15], 0);
+  const cropped = cropRgba(padded.rgba, padded.pw, w, h);
+  assert.deepEqual([...cropped], [...rgba]);
+
+  // Decode [-1, 1] NCHW tensor
+  const t = {
+    dims: [1, 3, 1, 2],
+    data: new Float32Array([-1, 1, 0, 0, 1, -1]),
+  };
+  const decoded = decodeInpaintTensor(t, 2, 1);
+  assert.deepEqual([...decoded], [0, 128, 255, 255, 255, 128, 0, 255]);
 });

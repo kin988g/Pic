@@ -1,4 +1,5 @@
 import { modelManager } from "./onnx-pool.js";
+import { isValidOnnxHeader } from "./model-spec.js";
 
 export const UPSCALE_MAX_EDGE = 2400;
 export const DEFAULT_UPSCALE = Object.freeze({
@@ -637,6 +638,7 @@ const MODEL_META_KEY = "/__pic_upscale_model__.json";
 let loadedModel = null; // { id, name, bytes, blob }
 let storedMeta = null; // { id, name, bytes }
 let currentDevice = null;
+let currentModelScale = null;
 let engine = null; // { worker, pending }
 let jobCounter = 0;
 
@@ -738,6 +740,7 @@ export async function storedUpscaleModel() {
       name: loadedModel.name,
       bytes: loadedModel.bytes,
       device: currentDevice,
+      modelScale: currentModelScale,
     };
   }
   try {
@@ -756,7 +759,11 @@ export async function storedUpscaleModel() {
       name: String(meta.name),
       bytes: Number(meta.bytes),
     };
-    return { ...storedMeta, device: currentDevice };
+    return {
+      ...storedMeta,
+      device: currentDevice,
+      modelScale: currentModelScale,
+    };
   } catch {
     return null;
   }
@@ -770,14 +777,22 @@ export function lastUpscaleDevice() {
   return currentDevice;
 }
 
+export function lastUpscaleModelScale() {
+  return currentModelScale;
+}
+
 export async function loadUpscaleModel(file) {
   if (!file || !/\.onnx$/i.test(file.name || "")) {
-    throw new Error("请选择 .onnx 格式的 2× 超分模型文件");
+    throw new Error("请选择 .onnx 格式的超分模型文件（支持 2× / 3× / 4× 模型）");
   }
   if (!file.size || file.size < 1024) {
     throw new Error("模型文件为空或过小，请检查文件完整性");
   }
   const bytes = await file.arrayBuffer();
+  const header = new Uint8Array(bytes, 0, Math.min(64, bytes.byteLength));
+  if (!isValidOnnxHeader(header)) {
+    throw new Error("模型文件已损坏或不是有效的 ONNX 格式");
+  }
   const blob = new Blob([bytes], { type: "application/octet-stream" });
   const id = `${file.name}:${file.size}:${Date.now()}`;
 
@@ -791,6 +806,7 @@ export async function loadUpscaleModel(file) {
     throw new Error("ONNX 超分模型加载失败：" + (err?.message || err));
   }
 
+  currentModelScale = null;
   loadedModel = { id, name: file.name, bytes: file.size, blob };
   storedMeta = { id, name: file.name, bytes: file.size };
   clearUpscaleCache();
@@ -815,6 +831,7 @@ export async function loadUpscaleModel(file) {
     name: loadedModel.name,
     bytes: loadedModel.bytes,
     device: currentDevice,
+    modelScale: currentModelScale,
     warning,
   };
 }
@@ -823,6 +840,7 @@ export async function clearUpscaleModel() {
   loadedModel = null;
   storedMeta = null;
   currentDevice = null;
+  currentModelScale = null;
   clearUpscaleCache();
   await modelManager.release("upscale");
   try {
@@ -898,6 +916,7 @@ async function runOnnxTiled2x(rgba, width, height, denoise, model) {
       [tileIn.buffer],
     );
     if (reply.device) currentDevice = reply.device;
+    if (reply.modelScale) currentModelScale = reply.modelScale;
     blendTileToOutput(accum, outW, outH, reply.rgba, tile, scale);
   }
 
@@ -1096,12 +1115,19 @@ export function setupUpscale(container, refresh) {
         ? "WebGPU"
         : "WASM"
       : "";
+    const scaleHint =
+      (modelInfo?.modelScale || currentModelScale) === 4
+        ? "4×→2× 超采样"
+        : (modelInfo?.modelScale || currentModelScale) === 3
+          ? "3×→2× 重采样"
+          : "";
     statusEl.textContent =
       [
         customMessage,
         modelInfo
           ? `已载入 ${modelInfo.name}（${formatMiB(modelInfo.bytes)}）`
-          : "当前引擎：内置边缘定向 2× 超分（支持载入 Real-ESRGAN / Swin2SR / ESPCN .onnx）",
+          : "当前引擎：内置边缘定向 2× 超分（推荐载入可商用 4× SPAN / realesr-general-x4v3 / RealESRGAN-x2plus / Swin2SR .onnx，4× 自动超采样至 2×）",
+        scaleHint,
         deviceText ? "推理：" + deviceText : "",
       ]
         .filter(Boolean)

@@ -5,7 +5,7 @@ import { toMask, toPlanarRGB } from "./mask-model.js";
 const rmbg =
   "https://huggingface.co/briaai/RMBG-1.4/resolve/da1d078376e6691105a5530a374a010627fc60b5/onnx/";
 
-export const LOCAL_MODEL_MIN_BYTES = 10 * 1024 * 1024;
+export const LOCAL_MODEL_MIN_BYTES = 5 * 1024 * 1024;
 export const LOCAL_MODEL_MAX_BYTES = 600 * 1024 * 1024;
 
 export const models = {
@@ -35,6 +35,13 @@ export const models = {
     license: "MIT",
     commercial: true,
     label: "BiRefNet-lite 高精度（可商用）",
+    norm: "imagenet",
+  },
+  ben2: {
+    size: 1024,
+    license: "MIT",
+    commercial: true,
+    label: "BEN2 复杂边缘高精度（可商用）",
     norm: "imagenet",
   },
   rmbg: {
@@ -68,6 +75,15 @@ export const variants = {
     model: "birefnet",
     label: "BiRefNet-lite 高精度（本地）",
     cacheKey: "https://pic-local.invalid/models/birefnet-local.onnx",
+    gpu: true,
+    local: true,
+    license: "MIT",
+    commercial: true,
+  },
+  "ben2-local": {
+    model: "ben2",
+    label: "BEN2 复杂边缘高精度（本地）",
+    cacheKey: "https://pic-local.invalid/models/ben2-local.onnx",
     gpu: true,
     local: true,
     license: "MIT",
@@ -128,8 +144,8 @@ export function identify(bytes, sha256) {
 }
 
 // Identify either an exact verified official weight (via bytes + SHA-256) or a
-// user-supplied local commercial ONNX file (IS-Net / BiRefNet) within a safe
-// file size range. Rejects non-.onnx files and implausible sizes.
+// user-supplied local commercial ONNX file (IS-Net / BiRefNet / BEN2) within a
+// safe file size range. Rejects non-.onnx files and implausible sizes.
 export function classifyLocalModel(fileName, bytes, sha256) {
   if (typeof bytes === "number" && typeof sha256 === "string") {
     const exact = identify(bytes, sha256);
@@ -144,6 +160,7 @@ export function classifyLocalModel(fileName, bytes, sha256) {
     bytes > LOCAL_MODEL_MAX_BYTES
   )
     return undefined;
+  if (/ben[-_]?2/i.test(base)) return "ben2-local";
   if (/birefnet/i.test(base)) return "birefnet-local";
   if (/is[-_]?net/i.test(base)) return "isnet-local";
   return undefined;
@@ -214,6 +231,8 @@ export const pick = (available, gpu, model = "rmbg") => {
     return available.includes("isnet-local") ? "isnet-local" : undefined;
   if (model === "birefnet")
     return available.includes("birefnet-local") ? "birefnet-local" : undefined;
+  if (model === "ben2")
+    return available.includes("ben2-local") ? "ben2-local" : undefined;
   return available.find((id) => variants[id]?.model === model);
 };
 
@@ -231,11 +250,12 @@ export function detectGPU() {
 
 // U²-Net expects ImageNet statistics after scaling by the brightest channel.
 // RMBG-1.4 and IS-Net expect x / 255 - 0.5 with unit deviation.
-// BiRefNet expects standard ImageNet normalization (x / 255 - mean) / std.
+// BiRefNet and BEN2 expect standard ImageNet normalization (x / 255 - mean) / std.
 export function tensorData(rgba, size, model) {
   if (model === "rmbg" || model === "isnet")
     return toPlanarRGB(rgba, size, "centered");
-  if (model === "birefnet") return toPlanarRGB(rgba, size, "imagenet");
+  if (model === "birefnet" || model === "ben2")
+    return toPlanarRGB(rgba, size, "imagenet");
   return toPlanarRGB(rgba, size, "imagenet-peak");
 }
 

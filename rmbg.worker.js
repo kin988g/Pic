@@ -1,4 +1,10 @@
-import { toMask, toPlanarRGB } from "./mask-model.js";
+import {
+  resizeAlphaMap,
+  resizeSquareRGBA,
+  resolveMattingIO,
+  toMask,
+  toPlanarRGB,
+} from "./mask-model.js";
 import { backend, detectGPU, models } from "./model-spec.js";
 import * as ort from "onnxruntime-web/webgpu";
 import runtime from "./node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.jsep.mjs?url";
@@ -37,20 +43,44 @@ async function open(variant, weights, device) {
 }
 
 async function run({ session }, rgba, { size, norm, applySigmoid }) {
-  const input = new ort.Tensor("float32", toPlanarRGB(rgba, size, norm), [
-    1,
-    3,
+  const { inputName, outputName, inferWidth, inferHeight } = resolveMattingIO(
+    session,
     size,
-    size,
-  ]);
-  const [output] = session.outputNames;
+  );
+  const workRgba =
+    inferWidth === size && inferHeight === size
+      ? rgba
+      : resizeSquareRGBA(rgba, size, size, inferWidth, inferHeight);
+  const input = new ort.Tensor(
+    "float32",
+    toPlanarRGB(workRgba, inferWidth, norm, inferHeight),
+    [1, 3, inferHeight, inferWidth],
+  );
   let result = null;
   try {
-    result = await session.run({ [session.inputNames[0]]: input }, [output]);
-    return toMask(result[output].data, size, { applySigmoid });
+    result = await session.run({ [inputName]: input }, [outputName]);
+    const outTensor = result[outputName];
+    const dims = outTensor?.dims || [];
+    const outH =
+      dims.length === 4 && Number.isInteger(dims[2]) && dims[2] > 0
+        ? dims[2]
+        : inferHeight;
+    const outW =
+      dims.length === 4 && Number.isInteger(dims[3]) && dims[3] > 0
+        ? dims[3]
+        : inferWidth;
+    const rawAlpha = toMask(outTensor.data, undefined, { applySigmoid });
+    const expectedLen = outW * outH;
+    const sizedAlpha =
+      rawAlpha.length >= expectedLen
+        ? rawAlpha.subarray(0, expectedLen)
+        : rawAlpha;
+    return outW === size && outH === size
+      ? new Uint8ClampedArray(sizedAlpha)
+      : resizeAlphaMap(sizedAlpha, outW, outH, size, size);
   } finally {
     input.dispose?.();
-    result?.[output]?.dispose?.();
+    result?.[outputName]?.dispose?.();
   }
 }
 

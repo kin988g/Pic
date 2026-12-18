@@ -1,7 +1,228 @@
 import { repairTexture } from "./texture.js";
 import { repairGradient } from "./repair.js";
 import { recognizeOriented } from "./orientation.js";
+import { mergeTextDetections } from "./dbnet-codec.js";
+import { isValidOnnxHeader } from "./model-spec.js";
+import { modelManager } from "./onnx-pool.js";
 const DEFAULT_IDLE_MS = 45_000;
+
+const TEXT_DET_CACHE = "pic-text-det-models-v1";
+const TEXT_DET_BLOB_URL = "https://pic.local/text-det-model.onnx";
+const TEXT_DET_META_URL = "https://pic.local/text-det-model.json";
+
+let textDetWorker = null;
+let textDetPending = new Map();
+let textDetJobId = 0;
+let textDetWeights = null; // { blob, name, bytes, key }
+let textDetCacheChecked = false;
+let textDetDevice = null;
+
+async function openTextDetCache() {
+  if (typeof caches === "undefined") return null;
+  try {
+    return await caches.open(TEXT_DET_CACHE);
+  } catch {
+    return null;
+  }
+}
+
+async function releaseTextDetWorker() {
+  if (!textDetWorker) return;
+  const worker = textDetWorker;
+  const pending = textDetPending;
+  textDetWorker = null;
+  textDetPending = new Map();
+  for (const job of pending.values()) {
+    job.reject(new Error("文字检测引擎已释放"));
+  }
+  try {
+    worker.terminate();
+  } catch {
+    // Best-effort worker cleanup.
+  }
+}
+
+modelManager.register("text-det", {
+  release: releaseTextDetWorker,
+});
+
+function ensureTextDetWorker() {
+  if (textDetWorker) return textDetWorker;
+  const worker = new Worker(new URL("./dbnet.worker.js", import.meta.url), {
+    type: "module",
+  });
+  const pending = new Map();
+  textDetWorker = worker;
+  textDetPending = pending;
+  worker.onmessage = ({ data }) => {
+    const job = pending.get(data.id);
+    if (!job) return;
+    pending.delete(data.id);
+    if (data.error) job.reject(new Error(data.error));
+    else job.resolve(data);
+  };
+  worker.onerror = () => {
+    worker.terminate();
+    if (textDetWorker === worker) {
+      textDetWorker = null;
+      textDetPending = new Map();
+    }
+    for (const job of pending.values()) {
+      job.reject(new Error("无法加载 DBNet 文字检测引擎"));
+    }
+    pending.clear();
+  };
+  return worker;
+}
+
+function submitTextDet(payload, transfers = []) {
+  const worker = ensureTextDetWorker();
+  const pending = textDetPending;
+  return new Promise((resolve, reject) => {
+    const id = ++textDetJobId;
+    pending.set(id, { resolve, reject });
+    worker.postMessage({ id, ...payload }, transfers);
+  });
+}
+
+export async function getTextDetModelInfo() {
+  if (!textDetWeights && !textDetCacheChecked) {
+    textDetCacheChecked = true;
+    const cache = await openTextDetCache();
+    if (cache) {
+      try {
+        const [blobRes, metaRes] = await Promise.all([
+          cache.match(TEXT_DET_BLOB_URL),
+          cache.match(TEXT_DET_META_URL),
+        ]);
+        if (blobRes && metaRes) {
+          const blob = await blobRes.blob();
+          const meta = await metaRes.json();
+          if (blob.size > 0 && meta?.name) {
+            textDetWeights = {
+              blob,
+              name: String(meta.name),
+              bytes: blob.size,
+              key: `${meta.name}:${blob.size}`,
+            };
+          }
+        }
+      } catch {
+        // Ignore broken cache entries.
+      }
+    }
+  }
+  if (!textDetWeights) {
+    return { ready: false, name: "", bytes: 0, device: textDetDevice };
+  }
+  return {
+    ready: true,
+    name: textDetWeights.name,
+    bytes: textDetWeights.bytes,
+    device: textDetDevice,
+  };
+}
+
+export async function loadTextDetModel(file) {
+  if (!file || typeof file.arrayBuffer !== "function") {
+    throw new Error("请选择有效的本地 DBNet .onnx 模型文件");
+  }
+  const name = String(file.name || "dbnet.onnx").trim() || "dbnet.onnx";
+  if (!/\.onnx$/i.test(name)) {
+    throw new Error(
+      "仅支持 .onnx 格式（推荐 PaddleOCR ch_PP-OCRv4_det_infer.onnx / PP-OCRv5_mobile_det.onnx）",
+    );
+  }
+  if (!Number.isFinite(file.size) || file.size < 1024) {
+    throw new Error("模型文件过小或已损坏");
+  }
+  const buffer = await file.arrayBuffer();
+  const header = new Uint8Array(buffer, 0, Math.min(64, buffer.byteLength));
+  if (!isValidOnnxHeader(header)) {
+    throw new Error("模型文件已损坏或不是有效的 ONNX 格式");
+  }
+  const blob = new Blob([buffer], { type: "application/octet-stream" });
+  const key = `${name}:${blob.size}:${Date.now()}`;
+
+  if (typeof Worker !== "undefined") {
+    await modelManager.acquire("text-det");
+    try {
+      const res = await submitTextDet({ type: "init", modelKey: key, weights: blob });
+      if (res.device) textDetDevice = res.device;
+    } catch (err) {
+      await modelManager.release("text-det");
+      throw new Error("DBNet 文字检测模型加载失败：" + (err?.message || err));
+    }
+  }
+
+  textDetWeights = { blob, name, bytes: blob.size, key };
+  textDetCacheChecked = true;
+
+  let warning = "";
+  try {
+    const cache = await openTextDetCache();
+    if (cache) {
+      await Promise.all([
+        cache.put(TEXT_DET_BLOB_URL, new Response(blob)),
+        cache.put(
+          TEXT_DET_META_URL,
+          new Response(
+            JSON.stringify({ name, bytes: blob.size, savedAt: Date.now() }),
+            { headers: { "content-type": "application/json" } },
+          ),
+        ),
+      ]);
+    } else {
+      warning = "模型已载入（当前环境不支持持久化缓存，刷新后需重新选择）";
+    }
+  } catch {
+    warning = "模型可用，但浏览器未能保存缓存（刷新后需重新载入）";
+  }
+
+  return { name, bytes: blob.size, device: textDetDevice, warning };
+}
+
+export async function removeTextDetModel() {
+  textDetWeights = null;
+  textDetDevice = null;
+  textDetCacheChecked = true;
+  await modelManager.release("text-det");
+  const cache = await openTextDetCache();
+  if (cache) {
+    try {
+      await Promise.all([
+        cache.delete(TEXT_DET_BLOB_URL),
+        cache.delete(TEXT_DET_META_URL),
+      ]);
+    } catch {
+      // Ignore cleanup failures.
+    }
+  }
+}
+
+export async function detectTextWithDbNet(canvas) {
+  if (!canvas || typeof Worker === "undefined") return [];
+  const info = await getTextDetModelInfo();
+  if (!info.ready || !textDetWeights?.blob) return [];
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  const { width, height } = canvas;
+  if (!ctx || !width || !height) return [];
+  const rgba = new Uint8ClampedArray(ctx.getImageData(0, 0, width, height).data);
+  await modelManager.acquire("text-det");
+  const reply = await submitTextDet(
+    {
+      type: "detect",
+      rgba,
+      width,
+      height,
+      modelKey: textDetWeights.key,
+      weights: textDetWeights.blob,
+    },
+    [rgba.buffer],
+  );
+  if (reply.device) textDetDevice = reply.device;
+  return Array.isArray(reply.boxes) ? reply.boxes : [];
+}
 
 export function createOcrPool(factory, idleMs = DEFAULT_IDLE_MS) {
   const timeout =
@@ -129,8 +350,18 @@ async function runRecognize(worker, canvas, oriented) {
 }
 
 export async function recognize(canvas, shared, oriented = false) {
-  if (shared) return runRecognize(shared, canvas, oriented);
-  return defaultPool.run((worker) => runRecognize(worker, canvas, oriented));
+  const rows = shared
+    ? await runRecognize(shared, canvas, oriented)
+    : await defaultPool.run((worker) => runRecognize(worker, canvas, oriented));
+  if (typeof Worker !== "undefined") {
+    try {
+      const dbBoxes = await detectTextWithDbNet(canvas);
+      if (dbBoxes.length) return mergeTextDetections(rows, dbBoxes);
+    } catch (err) {
+      console.warn("DBNet 文字检测失败，已回退纯 Tesseract 结果：", err);
+    }
+  }
+  return rows;
 }
 
 // Sample the top and bottom margins independently for each product image.

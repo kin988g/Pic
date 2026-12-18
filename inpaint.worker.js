@@ -1,4 +1,12 @@
 import { detectGPU } from "./model-spec.js";
+import {
+  cropRgba,
+  decodeInpaintTensor,
+  padRgbaAndMaskToAlign,
+  resizeMask,
+  resizeRGBA,
+  resolveInpaintModelSpec,
+} from "./inpaint-codec.js";
 import * as ort from "onnxruntime-web/webgpu";
 import runtime from "./node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.jsep.mjs?url";
 import wasm from "./node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.jsep.wasm?url";
@@ -12,169 +20,6 @@ ort.env.wasm.wasmPaths = {
 const gpuPromise = detectGPU();
 let gpuFailed = false;
 let current = null; // { key, device, session, spec }
-
-function extractInputMeta(session) {
-  const meta = {};
-  const raw = session.inputMetadata;
-  if (!raw) return meta;
-  if (Array.isArray(raw)) {
-    for (let i = 0; i < session.inputNames.length; i++) {
-      if (raw[i]) meta[session.inputNames[i]] = raw[i];
-    }
-  } else if (typeof raw === "object") {
-    Object.assign(meta, raw);
-  }
-  return meta;
-}
-
-function resolveModelSpec(session) {
-  const names = session.inputNames || [];
-  const meta = extractInputMeta(session);
-
-  const maskName =
-    names.find((n) => /mask/i.test(n)) || (names.length >= 2 ? names[1] : null);
-  const imageName =
-    names.find((n) => n !== maskName) || names[0] || "image";
-
-  const imageInfo = meta[imageName] || {};
-  const maskInfo = maskName ? meta[maskName] || {} : {};
-  const imageType = String(imageInfo.type || "").toLowerCase();
-  const maskType = String(maskInfo.type || "").toLowerCase();
-  const imageShape = Array.isArray(imageInfo.shape) ? imageInfo.shape : [];
-
-  const isUint8 = imageType === "uint8" || maskType === "uint8";
-  const single4ch =
-    !maskName &&
-    imageShape.length === 4 &&
-    (imageShape[1] === 4 || imageShape[3] === 4);
-
-  let fixedHeight = null;
-  let fixedWidth = null;
-  if (imageShape.length === 4) {
-    const h = Number(imageShape[2]);
-    const w = Number(imageShape[3]);
-    if (Number.isInteger(h) && h >= 64 && h <= 2048) fixedHeight = h;
-    if (Number.isInteger(w) && w >= 64 && w <= 2048) fixedWidth = w;
-  }
-
-  return {
-    imageName,
-    maskName,
-    outputName: session.outputNames[0],
-    isUint8,
-    single4ch,
-    // Official MI-GAN uint8 ONNX pipelines expect mask=255 for known, 0 for hole.
-    invertMask: isUint8,
-    fixedHeight,
-    fixedWidth,
-  };
-}
-
-function resizeRGBA(src, srcW, srcH, dstW, dstH) {
-  if (srcW === dstW && srcH === dstH) return src;
-  const out = new Uint8ClampedArray(dstW * dstH * 4);
-  const scaleX = srcW / dstW;
-  const scaleY = srcH / dstH;
-  for (let y = 0; y < dstH; y++) {
-    const sy = (y + 0.5) * scaleY - 0.5;
-    const y0 = Math.max(0, Math.min(srcH - 1, Math.floor(sy)));
-    const y1 = Math.max(0, Math.min(srcH - 1, y0 + 1));
-    const fy = Math.max(0, Math.min(1, sy - y0));
-    for (let x = 0; x < dstW; x++) {
-      const sx = (x + 0.5) * scaleX - 0.5;
-      const x0 = Math.max(0, Math.min(srcW - 1, Math.floor(sx)));
-      const x1 = Math.max(0, Math.min(srcW - 1, x0 + 1));
-      const fx = Math.max(0, Math.min(1, sx - x0));
-      const i00 = (y0 * srcW + x0) * 4;
-      const i10 = (y0 * srcW + x1) * 4;
-      const i01 = (y1 * srcW + x0) * 4;
-      const i11 = (y1 * srcW + x1) * 4;
-      const dstIdx = (y * dstW + x) * 4;
-      for (let c = 0; c < 4; c++) {
-        const top = src[i00 + c] * (1 - fx) + src[i10 + c] * fx;
-        const bot = src[i01 + c] * (1 - fx) + src[i11 + c] * fx;
-        out[dstIdx + c] = Math.round(top * (1 - fy) + bot * fy);
-      }
-    }
-  }
-  return out;
-}
-
-function resizeMask(src, srcW, srcH, dstW, dstH) {
-  if (srcW === dstW && srcH === dstH) return src;
-  const out = new Uint8Array(dstW * dstH);
-  const scaleX = srcW / dstW;
-  const scaleY = srcH / dstH;
-  for (let y = 0; y < dstH; y++) {
-    const sy0 = Math.max(0, Math.floor(y * scaleY));
-    const sy1 = Math.min(srcH, Math.max(sy0 + 1, Math.ceil((y + 1) * scaleY)));
-    for (let x = 0; x < dstW; x++) {
-      const sx0 = Math.max(0, Math.floor(x * scaleX));
-      const sx1 = Math.min(srcW, Math.max(sx0 + 1, Math.ceil((x + 1) * scaleX)));
-      let hit = 0;
-      for (let sy = sy0; sy < sy1 && !hit; sy++) {
-        const row = sy * srcW;
-        for (let sx = sx0; sx < sx1; sx++) {
-          if (src[row + sx]) {
-            hit = 1;
-            break;
-          }
-        }
-      }
-      out[y * dstW + x] = hit;
-    }
-  }
-  return out;
-}
-
-function decodeOutputTensor(tensor, width, height) {
-  const data = tensor.data;
-  const dims = tensor.dims || [];
-  const pixels = width * height;
-  const out = new Uint8ClampedArray(pixels * 4);
-
-  const isNHWC = dims.length === 4 && dims[3] === 3 && dims[1] !== 3;
-  const isUint8 = data instanceof Uint8Array || data instanceof Uint8ClampedArray;
-
-  let scale = 1;
-  let bias = 0;
-  if (!isUint8) {
-    let min = Infinity;
-    let max = -Infinity;
-    const step = Math.max(1, Math.floor(data.length / 4096));
-    for (let i = 0; i < data.length; i += step) {
-      const v = data[i];
-      if (v < min) min = v;
-      if (v > max) max = v;
-    }
-    if (max <= 1.5 && min >= -0.25) {
-      scale = 255;
-      bias = 0;
-    } else if (max <= 1.5 && min < -0.25) {
-      scale = 127.5;
-      bias = 127.5;
-    } else {
-      scale = 1;
-      bias = 0;
-    }
-  }
-
-  for (let i = 0; i < pixels; i++) {
-    const o = i * 4;
-    if (isNHWC) {
-      const s = i * 3;
-      out[o] = Math.round(data[s] * scale + bias);
-      out[o + 1] = Math.round(data[s + 1] * scale + bias);
-      out[o + 2] = Math.round(data[s + 2] * scale + bias);
-    } else {
-      out[o] = Math.round(data[i] * scale + bias);
-      out[o + 1] = Math.round(data[pixels + i] * scale + bias);
-      out[o + 2] = Math.round(data[pixels * 2 + i] * scale + bias);
-    }
-    out[o + 3] = 255;
-  }
-  return out;
-}
 
 async function releaseSession() {
   if (!current) return;
@@ -194,18 +39,28 @@ async function openSession(modelKey, weights, fileName, device) {
   const session = await ort.InferenceSession.create(bytes, {
     executionProviders: [device],
   });
-  const spec = resolveModelSpec(session);
+  const spec = resolveInpaintModelSpec(session);
   current = { key: modelKey, device, session, spec };
   return current;
 }
 
 async function runInference(engine, rgba, mask, width, height) {
   const { session, spec } = engine;
+  const hasFixed = Boolean(spec.fixedWidth || spec.fixedHeight);
   const targetW = spec.fixedWidth || width;
   const targetH = spec.fixedHeight || height;
-  const inRgba = resizeRGBA(rgba, width, height, targetW, targetH);
-  const inMask = resizeMask(mask, width, height, targetW, targetH);
-  const pixels = targetW * targetH;
+  const baseRgba = resizeRGBA(rgba, width, height, targetW, targetH);
+  const baseMask = resizeMask(mask, width, height, targetW, targetH);
+
+  // Dynamic-size FFC/UNet models (e.g. dynamic LaMa) require dims divisible by 8.
+  const padded = hasFixed
+    ? { rgba: baseRgba, mask: baseMask, pw: targetW, ph: targetH }
+    : padRgbaAndMaskToAlign(baseRgba, baseMask, targetW, targetH, 8);
+  const inRgba = padded.rgba;
+  const inMask = padded.mask;
+  const runW = padded.pw;
+  const runH = padded.ph;
+  const pixels = runW * runH;
 
   const feeds = {};
   if (spec.single4ch) {
@@ -216,15 +71,15 @@ async function runInference(engine, rgba, mask, width, height) {
       const known = hole ? 0 : 1;
       buf[i] = known - 0.5;
       const o = i * 4;
-      buf[pixels + i] = hole ? 0 : (inRgba[o] / 127.5 - 1);
-      buf[pixels * 2 + i] = hole ? 0 : (inRgba[o + 1] / 127.5 - 1);
-      buf[pixels * 3 + i] = hole ? 0 : (inRgba[o + 2] / 127.5 - 1);
+      buf[pixels + i] = hole ? 0 : inRgba[o] / 127.5 - 1;
+      buf[pixels * 2 + i] = hole ? 0 : inRgba[o + 1] / 127.5 - 1;
+      buf[pixels * 3 + i] = hole ? 0 : inRgba[o + 2] / 127.5 - 1;
     }
     feeds[spec.imageName] = new ort.Tensor("float32", buf, [
       1,
       4,
-      targetH,
-      targetW,
+      runH,
+      runW,
     ]);
   } else if (spec.isUint8) {
     const imgBuf = new Uint8Array(pixels * 3);
@@ -240,15 +95,15 @@ async function runInference(engine, rgba, mask, width, height) {
     feeds[spec.imageName] = new ort.Tensor("uint8", imgBuf, [
       1,
       3,
-      targetH,
-      targetW,
+      runH,
+      runW,
     ]);
     if (spec.maskName) {
       feeds[spec.maskName] = new ort.Tensor("uint8", maskBuf, [
         1,
         1,
-        targetH,
-        targetW,
+        runH,
+        runW,
       ]);
     }
   } else {
@@ -265,23 +120,35 @@ async function runInference(engine, rgba, mask, width, height) {
     feeds[spec.imageName] = new ort.Tensor("float32", imgBuf, [
       1,
       3,
-      targetH,
-      targetW,
+      runH,
+      runW,
     ]);
     if (spec.maskName) {
       feeds[spec.maskName] = new ort.Tensor("float32", maskBuf, [
         1,
         1,
-        targetH,
-        targetW,
+        runH,
+        runW,
       ]);
     }
   }
 
-  const results = await session.run(feeds, [spec.outputName]);
-  const outTensor = results[spec.outputName];
-  const decoded = decodeOutputTensor(outTensor, targetW, targetH);
-  return resizeRGBA(decoded, targetW, targetH, width, height);
+  let results = null;
+  try {
+    results = await session.run(feeds, [spec.outputName]);
+    const outTensor = results[spec.outputName];
+    const decodedPadded = decodeInpaintTensor(outTensor, runW, runH);
+    const decoded =
+      runW === targetW && runH === targetH
+        ? decodedPadded
+        : cropRgba(decodedPadded, runW, targetW, targetH);
+    return resizeRGBA(decoded, targetW, targetH, width, height);
+  } finally {
+    for (const tensor of Object.values(feeds)) {
+      tensor?.dispose?.();
+    }
+    results?.[spec.outputName]?.dispose?.();
+  }
 }
 
 async function predict({ rgba, mask, width, height, modelKey, weights, fileName }) {

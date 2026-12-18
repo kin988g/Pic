@@ -1,4 +1,5 @@
 import { modelManager } from "./onnx-pool.js";
+import { isValidOnnxHeader } from "./model-spec.js";
 
 const CACHE_NAME = "pic-inpaint-models-v1";
 const MODEL_BLOB_URL = "/__pic-inpaint-model__/weights.onnx";
@@ -956,6 +957,10 @@ export async function loadInpaintModel(file) {
   }
 
   const buffer = await file.arrayBuffer();
+  const header = new Uint8Array(buffer, 0, Math.min(64, buffer.byteLength));
+  if (!isValidOnnxHeader(header)) {
+    throw new Error("模型文件已损坏或不是有效的 ONNX 格式");
+  }
   const blob = new Blob([buffer], { type: "application/octet-stream" });
   await modelManager.release("inpaint");
 

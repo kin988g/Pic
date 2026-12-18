@@ -13,6 +13,7 @@ import {
   clearUpscaleCache,
 } from "./upscale.js";
 import { modelManager } from "./onnx-pool.js";
+import { decodeUpscaleTensor, rgbaToPaddedNCHW } from "./upscale-codec.js";
 
 function bilinear2xReference(rgba, w, h) {
   const outW = w * 2;
@@ -534,4 +535,108 @@ test("upscaleEdgeDirected2x uses premultiplied alpha so transparent PNG edges ne
       );
     }
   }
+});
+
+test("decodeUpscaleTensor supports 2x native, 4x->2x box super-sampling, 3x->2x resampling, NHWC, and alpha preservation", () => {
+  const srcW = 3;
+  const srcH = 2;
+  const srcRgba = new Uint8ClampedArray(srcW * srcH * 4);
+  for (let i = 0; i < srcW * srcH; i++) {
+    srcRgba[i * 4] = 80;
+    srcRgba[i * 4 + 1] = 120;
+    srcRgba[i * 4 + 2] = 160;
+    srcRgba[i * 4 + 3] = i % 2 === 0 ? 255 : 100;
+  }
+  const { pw, ph } = rgbaToPaddedNCHW(srcRgba, srcW, srcH, 8);
+  assert.equal(pw, 8);
+  assert.equal(ph, 8);
+
+  // 1. 4x -> 2x Super-Sampling (e.g. realesr-general-x4v3 / 4x_SPAN):
+  // Fill each 2x2 subpixel block of the 4x output with [0.2, 0.4, 0.6, 0.8] -> exact average = 0.5 -> 128!
+  const out4W = pw * 4;
+  const out4H = ph * 4;
+  const plane4 = out4W * out4H;
+  const data4 = new Float32Array(3 * plane4);
+  for (let y = 0; y < out4H; y++) {
+    for (let x = 0; x < out4W; x++) {
+      const q = (y & 1) * 2 + (x & 1);
+      const valR = [0.2, 0.4, 0.6, 0.8][q];
+      const idx = y * out4W + x;
+      data4[idx] = valR;
+      data4[plane4 + idx] = 0.5;
+      data4[plane4 * 2 + idx] = 1.0;
+    }
+  }
+  const ss = decodeUpscaleTensor(
+    { dims: [1, 3, out4H, out4W], data: data4 },
+    srcRgba,
+    srcW,
+    srcH,
+    pw,
+    ph,
+    2,
+  );
+  assert.equal(ss.modelScale, 4);
+  assert.equal(ss.width, srcW * 2);
+  assert.equal(ss.height, srcH * 2);
+  assert.equal(ss.rgba[0], 128); // exact 4-subpixel average of [0.2, 0.4, 0.6, 0.8] * 255
+  assert.equal(ss.rgba[1], 128);
+  assert.equal(ss.rgba[2], 255);
+  assert.ok(ss.rgba[3] > 0 && ss.rgba[3] <= 255);
+
+  // 2. Native 2x NHWC in [0, 255] range
+  const out2W = pw * 2;
+  const out2H = ph * 2;
+  const data2NHWC = new Float32Array(out2W * out2H * 3);
+  for (let i = 0; i < out2W * out2H; i++) {
+    data2NHWC[i * 3] = 200;
+    data2NHWC[i * 3 + 1] = 100;
+    data2NHWC[i * 3 + 2] = 50;
+  }
+  const native2 = decodeUpscaleTensor(
+    { dims: [1, out2H, out2W, 3], data: data2NHWC },
+    srcRgba,
+    srcW,
+    srcH,
+    pw,
+    ph,
+    2,
+  );
+  assert.equal(native2.modelScale, 2);
+  assert.equal(native2.rgba[0], 200);
+  assert.equal(native2.rgba[1], 100);
+  assert.equal(native2.rgba[2], 50);
+
+  // 3. 3x -> 2x resampling
+  const out3W = pw * 3;
+  const out3H = ph * 3;
+  const data3 = new Float32Array(3 * out3W * out3H).fill(0.5);
+  const res3 = decodeUpscaleTensor(
+    { dims: [1, 3, out3H, out3W], data: data3 },
+    srcRgba,
+    srcW,
+    srcH,
+    pw,
+    ph,
+    2,
+  );
+  assert.equal(res3.modelScale, 3);
+  assert.equal(res3.width, srcW * 2);
+  assert.equal(res3.height, srcH * 2);
+  assert.equal(res3.rgba[0], 128);
+
+  // 4. Rejects unsupported scale (e.g. 5x)
+  assert.throws(
+    () =>
+      decodeUpscaleTensor(
+        { dims: [1, 3, ph * 5, pw * 5], data: new Float32Array(3 * ph * pw * 25) },
+        srcRgba,
+        srcW,
+        srcH,
+        pw,
+        ph,
+        2,
+      ),
+    /不支持的模型输出倍率/,
+  );
 });

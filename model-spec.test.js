@@ -164,6 +164,41 @@ test("按设备推荐下载版本，并从已有文件中挑选最合适的", ()
     "birefnet-local",
   );
   assert.equal(pick(["rmbg-fp16"], { f16: true }, "birefnet"), undefined);
+  assert.equal(
+    pick(["ben2-local", "birefnet-local"], { f16: true }, "ben2"),
+    "ben2-local",
+  );
+  assert.equal(pick(["birefnet-local"], { f16: true }, "ben2"), undefined);
+});
+
+test("BEN2 可商用模型槽位支持文件名识别、5MiB+ 量化体积、ImageNet 归一化与 WebGPU 推理", () => {
+  assert.equal(models.ben2.size, 1024);
+  assert.equal(models.ben2.commercial, true);
+  assert.equal(models.ben2.license, "MIT");
+  assert.equal(models.ben2.norm, "imagenet");
+  assert.equal(variants["ben2-local"].model, "ben2");
+  assert.equal(variants["ben2-local"].commercial, true);
+  assert.equal(variants["ben2-local"].local, true);
+  assert.equal(backend("ben2-local", { f16: false }), "webgpu");
+  assert.equal(backend("ben2-local", null), "wasm");
+  assert.equal(
+    classifyLocalModel("BEN2_Base.onnx", 190 * 1024 * 1024),
+    "ben2-local",
+  );
+  assert.equal(
+    classifyLocalModel("ben-2-int8.onnx", 6 * 1024 * 1024),
+    "ben2-local",
+  );
+  assert.equal(
+    classifyLocalModel("ben2.onnx", 2 * 1024 * 1024),
+    undefined,
+  );
+  assert.equal(normalizeModel({ model: "ben2" }), "ben2");
+
+  const px = new Uint8ClampedArray([128, 64, 32, 255]);
+  const ben = tensorData(px, 1, "ben2");
+  const bi = tensorData(px, 1, "birefnet");
+  assert.deepEqual([...ben], [...bi]);
 });
 
 test("RMBG/IS-Net 输入为 x/255-0.5 的平面 RGB，BiRefNet/U²-Net 沿用 ImageNet 归一化", () => {

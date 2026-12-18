@@ -117,11 +117,12 @@ function accept(id, blob) {
 const commercialTargetMap = {
   isnet: "isnet-local",
   birefnet: "birefnet-local",
+  ben2: "ben2-local",
 };
 
 export async function addWeights(file) {
   const invalid =
-    "无法识别该模型。请选择可商用 IS-Net（isnet*.onnx）、BiRefNet（birefnet*.onnx）、rembg v0.0.0 的 u2net.onnx，或 RMBG-1.4 onnx 目录下的 model_fp16.onnx、model.onnx、model_quantized.onnx";
+    "无法识别该模型。请选择可商用 BEN2（ben2*.onnx）、BiRefNet（birefnet*.onnx）、IS-Net（isnet*.onnx）、rembg v0.0.0 的 u2net.onnx，或 RMBG-1.4 onnx 目录下的 model_fp16.onnx、model.onnx、model_quantized.onnx";
   if (!file || typeof file.arrayBuffer !== "function") throw Error(invalid);
   const matchesOfficialSize = Object.values(variants).some(
     (v) => typeof v.bytes === "number" && v.bytes === file.size,
@@ -154,7 +155,7 @@ export async function addWeights(file) {
 export async function addCustomCommercialModel(file, targetModel) {
   if (!targetModel) return addWeights(file);
   const id = commercialTargetMap[targetModel];
-  if (!id) throw Error("仅支持载入 IS-Net 或 BiRefNet 可商用模型");
+  if (!id) throw Error("仅支持载入 BEN2、BiRefNet 或 IS-Net 可商用模型");
   if (!file || typeof file.arrayBuffer !== "function")
     throw Error("请选择有效的本地 .onnx 模型文件");
   if (!/\.onnx$/i.test(String(file.name || "").trim()))
@@ -164,7 +165,7 @@ export async function addCustomCommercialModel(file, targetModel) {
     file.size < LOCAL_MODEL_MIN_BYTES ||
     file.size > LOCAL_MODEL_MAX_BYTES
   )
-    throw Error("模型文件体积超出安全范围（需在 10 MiB 至 600 MiB 之间）");
+    throw Error("模型文件体积超出安全范围（需在 5 MiB 至 600 MiB 之间）");
   const bytes = await file.arrayBuffer();
   const header = new Uint8Array(bytes, 0, Math.min(64, bytes.byteLength));
   if (!isValidOnnxHeader(header))
@@ -260,6 +261,7 @@ const missingPrompt = {
     "请先在「本地抠图模型」中载入可商用 IS-Net（isnet-general-use.onnx）",
   birefnet:
     "请先在「本地抠图模型」中载入可商用 BiRefNet-lite（birefnet*.onnx）",
+  ben2: "请先在「本地抠图模型」中载入可商用 BEN2（ben2*.onnx）",
   rmbg: "请先在「本地抠图模型」中下载或载入 RMBG-1.4",
 };
 

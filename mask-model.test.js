@@ -6,6 +6,9 @@ import {
   pointLimit,
   toPlanarRGB,
   toMask,
+  resolveMattingIO,
+  resizeSquareRGBA,
+  resizeAlphaMap,
 } from "./mask-model.js";
 
 test("蒙版修复不接受损坏笔迹，坐标、羽化、笔径限制在画布范围内", () => {
@@ -104,4 +107,62 @@ test("toMask 对裸 logits 自动应用 sigmoid 还原平滑软边，并保持 [
   const oversized = new Float32Array([0, 0.5, 1, 0.2, 99]);
   assert.equal(toMask(oversized, 2).length, 4);
   assert.throws(() => toMask(new Float32Array([0.5, 0.5, 0.5])), /主体/);
+});
+
+test("resolveMattingIO 自动探测固定输入分辨率并从多输出图中准确选择最终 mask 输出", () => {
+  // 1. Community 512x512 BiRefNet-lite with deep-supervision side outputs
+  const biSession = {
+    inputNames: ["input_image"],
+    outputNames: ["side_1", "side_2", "side_3", "output_image"],
+    inputMetadata: { input_image: { shape: [1, 3, 512, 512] } },
+    outputMetadata: {
+      side_1: { shape: [1, 1, 64, 64] },
+      side_2: { shape: [1, 1, 128, 128] },
+      side_3: { shape: [1, 1, 256, 256] },
+      output_image: { shape: [1, 1, 512, 512] },
+    },
+  };
+  const biIO = resolveMattingIO(biSession, 1024);
+  assert.equal(biIO.inputName, "input_image");
+  assert.equal(biIO.outputName, "output_image");
+  assert.equal(biIO.inferWidth, 512);
+  assert.equal(biIO.inferHeight, 512);
+
+  // 2. IS-Net style d0..d6 outputs -> selects d0
+  const isnetSession = {
+    inputNames: ["input"],
+    outputNames: ["d0", "d1", "d2", "d3", "d4", "d5", "d6"],
+    inputMetadata: { input: { shape: ["batch", 3, 1024, 1024] } },
+  };
+  const isIO = resolveMattingIO(isnetSession, 1024);
+  assert.equal(isIO.outputName, "d0");
+  assert.equal(isIO.inferWidth, 1024);
+
+  // 3. BEN2 / BiRefNet export with explicit 'alpha' output name & dynamic input
+  const benSession = {
+    inputNames: ["img"],
+    outputNames: ["aux", "alpha"],
+    inputMetadata: { img: { shape: [1, 3, "H", "W"] } },
+  };
+  const benIO = resolveMattingIO(benSession, 1024);
+  assert.equal(benIO.outputName, "alpha");
+  assert.equal(benIO.inferWidth, 1024);
+  assert.equal(benIO.inferHeight, 1024);
+
+  // 4. Resize helpers preserve uniform color and alpha cleanly
+  const solid = new Uint8ClampedArray(4 * 4 * 4);
+  for (let i = 0; i < 16; i++) {
+    solid[i * 4] = 120;
+    solid[i * 4 + 1] = 180;
+    solid[i * 4 + 2] = 60;
+    solid[i * 4 + 3] = 255;
+  }
+  const resized = resizeSquareRGBA(solid, 4, 4, 2, 2);
+  assert.equal(resized.length, 16);
+  assert.deepEqual([...resized.slice(0, 4)], [120, 180, 60, 255]);
+
+  const alpha4 = new Uint8ClampedArray(16).fill(200);
+  const alpha8 = resizeAlphaMap(alpha4, 4, 4, 8, 8);
+  assert.equal(alpha8.length, 64);
+  assert.ok(alpha8.every((v) => v === 200));
 });

@@ -4,6 +4,11 @@ import {
   getInpaintModelInfo,
   removeInpaintModel,
 } from "./inpaint.js";
+import {
+  loadTextDetModel,
+  getTextDetModelInfo,
+  removeTextDetModel,
+} from "./ocr.js";
 
 const clamp = (n, min = 0, max = 1) => Math.max(min, Math.min(max, n));
 const num = (v, fallback, min, max) =>
@@ -442,6 +447,12 @@ export function setupCleanup(container, getOriginal, scanText, refresh) {
     <div class="cleanup-auto">
       <label><input type="checkbox" data-auto-text>批量逐张自动清除原图文字</label>
       <input type="text" data-whitelist placeholder="保留词（逗号分隔），如 CIKR, PA66" aria-label="保留词（逗号分隔）">
+      <div class="cleanup-inpaint-actions">
+        <button type="button" data-det-load>载入 DBNet 文字检测模型 (.onnx)</button>
+        <button type="button" data-det-remove hidden>移除检测模型</button>
+        <input type="file" data-det-file accept=".onnx" hidden aria-label="载入 PaddleOCR DBNet 文字检测模型">
+      </div>
+      <small data-det-status>文字检测：内置 Tesseract（可选载入 PaddleOCR v4/v5 DBNet .onnx ~4.5MB，大幅提升斜排/艺术字/反白水印召回）</small>
     </div>
     <div class="cleanup-inpaint">
       <label>擦除填充模式
@@ -480,6 +491,10 @@ export function setupCleanup(container, getOriginal, scanText, refresh) {
   const pickBtn = container.querySelector("[data-pick]");
   const autoTextInput = container.querySelector("[data-auto-text]");
   const whitelistInput = container.querySelector("[data-whitelist]");
+  const detLoadBtn = container.querySelector("[data-det-load]");
+  const detRemoveBtn = container.querySelector("[data-det-remove]");
+  const detFileInput = container.querySelector("[data-det-file]");
+  const detStatus = container.querySelector("[data-det-status]");
   const inpaintModeSelect = container.querySelector("[data-inpaint-mode]");
   const inpaintBox = container.querySelector("[data-inpaint-box]");
   const inpaintLoadBtn = container.querySelector("[data-inpaint-load]");
@@ -499,6 +514,30 @@ export function setupCleanup(container, getOriginal, scanText, refresh) {
       !!state.whitelist.trim() ||
       state.inpaintMode !== "fast"
     );
+  }
+
+  async function refreshDetStatus(extraMessage = "") {
+    const info = await getTextDetModelInfo();
+    detRemoveBtn.hidden = !info.ready;
+    if (info.ready) {
+      const sizeMiB = (info.bytes / 1048576).toFixed(1);
+      const dev =
+        info.device === "webgpu"
+          ? "WebGPU"
+          : info.device === "wasm"
+            ? "WASM CPU"
+            : "已就绪";
+      detStatus.textContent = [
+        extraMessage,
+        `DBNet 文字检测：${info.name}（${sizeMiB} MiB · ${dev}）`,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+    } else {
+      detStatus.textContent =
+        extraMessage ||
+        "文字检测：内置 Tesseract（可选载入 PaddleOCR v4/v5 DBNet .onnx ~4.5MB，大幅提升斜排/艺术字/反白水印召回）";
+    }
   }
 
   async function refreshModelStatus(extraMessage = "") {
@@ -521,7 +560,7 @@ export function setupCleanup(container, getOriginal, scanText, refresh) {
     } else {
       inpaintStatus.textContent =
         extraMessage ||
-        "当前：离线结构扩散修复（开箱即用，可载入 LaMa / MI-GAN .onnx）";
+        "当前：离线结构扩散修复（开箱即用，推荐载入 MI-GAN-512 ~28MB 或 LaMa .onnx）";
     }
   }
 
@@ -659,6 +698,48 @@ export function setupCleanup(container, getOriginal, scanText, refresh) {
     }
   };
 
+  let detBusy = false;
+  detLoadBtn.onclick = () => {
+    if (detBusy) return;
+    detFileInput.click();
+  };
+
+  detFileInput.onchange = async () => {
+    const [file] = detFileInput.files;
+    detFileInput.value = "";
+    if (!file || detBusy) return;
+    detBusy = true;
+    detLoadBtn.disabled = true;
+    detRemoveBtn.disabled = true;
+    detStatus.textContent = "正在载入并校验 DBNet 文字检测模型…";
+    try {
+      const { warning } = await loadTextDetModel(file);
+      await refreshDetStatus(warning || "已载入并缓存");
+    } catch (e) {
+      detStatus.textContent = "载入失败：" + (e.message || "请重试");
+    } finally {
+      detBusy = false;
+      detLoadBtn.disabled = false;
+      detRemoveBtn.disabled = false;
+    }
+  };
+
+  detRemoveBtn.onclick = async () => {
+    if (detBusy) return;
+    detBusy = true;
+    detLoadBtn.disabled = true;
+    detRemoveBtn.disabled = true;
+    try {
+      await removeTextDetModel();
+      await refreshDetStatus("已移除 DBNet 模型，当前使用内置 Tesseract");
+    } finally {
+      detBusy = false;
+      detLoadBtn.disabled = false;
+      detRemoveBtn.disabled = false;
+    }
+  };
+
+  refreshDetStatus();
   refreshModelStatus();
 
   for (const input of cropInputs) {
