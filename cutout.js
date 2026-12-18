@@ -11,6 +11,7 @@ import {
   variants,
 } from "./model-spec.js";
 import { decodePhoto } from "./decode.js";
+import { sanitizeCutoutAlpha } from "./edge.js";
 import { modelManager } from "./onnx-pool.js";
 import {
   bytesToBase64,
@@ -364,7 +365,7 @@ async function predict(rgba, model) {
     [rgba.buffer],
   );
   if (reply.device) device = reply.device;
-  return reply.alpha;
+  return sanitizeCutoutAlpha(reply.alpha, spec.size, spec.size);
 }
 
 // Process tiles with overlapping read margins, keeping the source image

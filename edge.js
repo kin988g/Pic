@@ -61,3 +61,138 @@ export function refineEdges({ rgba, matte, width, height, rx, ry }) {
   }
   return matte;
 }
+
+function dilateBinaryMask(mask, width, height, radius) {
+  const horiz = new Uint8Array(width * height);
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    let count = 0;
+    const initEnd = Math.min(width - 1, radius);
+    for (let x = 0; x <= initEnd; x++) count += mask[row + x];
+    for (let x = 0; x < width; x++) {
+      horiz[row + x] = count > 0 ? 1 : 0;
+      const outX = x - radius;
+      if (outX >= 0) count -= mask[row + outX];
+      const inX = x + radius + 1;
+      if (inX < width) count += mask[row + inX];
+    }
+  }
+  const out = new Uint8Array(width * height);
+  for (let x = 0; x < width; x++) {
+    let count = 0;
+    const initEnd = Math.min(height - 1, radius);
+    for (let y = 0; y <= initEnd; y++) count += horiz[y * width + x];
+    for (let y = 0; y < height; y++) {
+      out[y * width + x] = count > 0 ? 1 : 0;
+      const outY = y - radius;
+      if (outY >= 0) count -= horiz[outY * width + x];
+      const inY = y + radius + 1;
+      if (inY < height) count += horiz[inY * width + x];
+    }
+  }
+  return out;
+}
+
+// Post-process neural matte alpha (e.g. BEN2/BiRefNet/IS-Net) to suppress:
+//   1. Tiny isolated Swin-window corner/border noise spikes (breaking #FFFFFF)
+//   2. Interior high-contrast silkscreen alpha dips (e.g. white logo on dark body)
+// while keeping outer AA edges, real interior holes, real edge-touching products,
+// and large semi-transparent regions completely intact.
+export function sanitizeCutoutAlpha(alpha, width, height) {
+  if (!alpha || width < 16 || height < 16) return alpha;
+  const total = width * height;
+  if (alpha.length < total) return alpha;
+
+  // 1. Clamp ultra-faint residual haze to 0
+  for (let i = 0; i < total; i++) {
+    if (alpha[i] <= 4) alpha[i] = 0;
+  }
+
+  // 2. Remove tiny isolated border-touching artifacts via capped DFS
+  const maxIslandArea = Math.max(64, Math.floor(0.0004 * total));
+  const tinySolidArea = Math.max(48, Math.floor(0.00012 * total));
+  const b = Math.min(4, Math.floor(width / 4), Math.floor(height / 4));
+  const visited = new Uint8Array(total);
+  const stack = [];
+  const comp = [];
+
+  for (let y = 0; y < height; y++) {
+    const onYBorder = y < b || y >= height - b;
+    for (let x = 0; x < width; x++) {
+      if (!onYBorder && x >= b && x < width - b) {
+        x = width - b - 1;
+        continue;
+      }
+      const start = y * width + x;
+      if (visited[start] || alpha[start] < 5) continue;
+
+      stack.length = 0;
+      comp.length = 0;
+      stack.push(start);
+      visited[start] = 1;
+      let maxA = 0;
+      let exceeded = false;
+
+      while (stack.length > 0) {
+        const idx = stack.pop();
+        const aVal = alpha[idx];
+        if (aVal > maxA) maxA = aVal;
+        comp.push(idx);
+        if (comp.length > maxIslandArea) {
+          exceeded = true;
+          break;
+        }
+        const cy = Math.floor(idx / width);
+        const cx = idx - cy * width;
+        if (cy > 0) {
+          const n = idx - width;
+          if (!visited[n] && alpha[n] >= 5) {
+            visited[n] = 1;
+            stack.push(n);
+          }
+        }
+        if (cy + 1 < height) {
+          const n = idx + width;
+          if (!visited[n] && alpha[n] >= 5) {
+            visited[n] = 1;
+            stack.push(n);
+          }
+        }
+        if (cx > 0) {
+          const n = idx - 1;
+          if (!visited[n] && alpha[n] >= 5) {
+            visited[n] = 1;
+            stack.push(n);
+          }
+        }
+        if (cx + 1 < width) {
+          const n = idx + 1;
+          if (!visited[n] && alpha[n] >= 5) {
+            visited[n] = 1;
+            stack.push(n);
+          }
+        }
+      }
+      if (!exceeded && (maxA < 220 || comp.length < tinySolidArea)) {
+        for (let k = 0; k < comp.length; k++) alpha[comp[k]] = 0;
+      }
+    }
+  }
+
+  // 3. Seal interior silkscreen alpha dips while keeping the full 0-6px outer
+  //    AA/defringe band, true holes, and large semi-transparent areas untouched
+  const voidMask = new Uint8Array(total);
+  const solidMask = new Uint8Array(total);
+  for (let i = 0; i < total; i++) {
+    if (alpha[i] < 115) voidMask[i] = 1;
+    if (alpha[i] >= 245) solidMask[i] = 1;
+  }
+  const nearVoid = dilateBinaryMask(voidMask, width, height, 6);
+  const nearSolid = dilateBinaryMask(solidMask, width, height, 10);
+  for (let i = 0; i < total; i++) {
+    if (!nearVoid[i] && nearSolid[i] && alpha[i] >= 145 && alpha[i] < 255) {
+      alpha[i] = 255;
+    }
+  }
+  return alpha;
+}

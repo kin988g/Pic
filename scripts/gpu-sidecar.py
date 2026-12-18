@@ -66,10 +66,11 @@ register_windows_cuda_dlls()
 
 try:
     import numpy as np
-    from PIL import Image
+    from PIL import Image, ImageFilter
 except ImportError as exc:
     np = None  # type: ignore
     Image = None  # type: ignore
+    ImageFilter = None  # type: ignore
     _CORE_IMPORT_ERR = str(exc)
 else:
     _CORE_IMPORT_ERR = ""
@@ -206,6 +207,101 @@ def find_torch_cuda_python(explicit: str = ""):
         except Exception:
             continue
     return None
+
+
+def _dilate_binary_fast(mask_bool: "np.ndarray", radius: int) -> "np.ndarray":
+    """O(1)-per-pixel separable 2D box dilation via NumPy cumulative sums (~2ms on 1024^2)."""
+    if radius <= 0:
+        return mask_bool
+    h, w = mask_bool.shape
+    r = min(radius, max(h, w))
+    # Horizontal pass
+    m = mask_bool.astype(np.int32)
+    pad_x = np.pad(m, ((0, 0), (r + 1, r)), mode="constant", constant_values=0)
+    cs_x = np.cumsum(pad_x, axis=1)
+    horiz = (cs_x[:, 2 * r + 1 :] - cs_x[:, :w]) > 0
+    # Vertical pass
+    pad_y = np.pad(horiz.astype(np.int32), ((r + 1, r), (0, 0)), mode="constant", constant_values=0)
+    cs_y = np.cumsum(pad_y, axis=0)
+    return (cs_y[2 * r + 1 :, :] - cs_y[:h, :]) > 0
+
+
+def sanitize_cutout_alpha(alpha_u8: "np.ndarray") -> "np.ndarray":
+    """
+    Post-process neural cutout alpha (e.g. BEN2/BiRefNet/IS-Net) to fix two
+    empirical matting defects without harming real silhouettes, defringe bands, or true holes:
+      1. Swin-window corner/border noise spikes: remove tiny isolated islands
+         touching the outer 4px frame (area < max(64, 0.04% of image)) while
+         keeping real products touching the edge and real detached parts intact.
+      2. Interior high-contrast silkscreen softening (e.g. white 'CIKR' letters
+         on black anodized hardware dipping to alpha 150-240): seal enclosed
+         semi-opaque pockets (>=7px from any alpha<115 void and within 10px of
+         solid alpha>=245 foreground) back to 255, leaving the entire 0-6px
+         outer AA/defringe band, real interior holes, and large translucent
+         regions untouched.
+    """
+    out = alpha_u8.copy()
+    h, w = out.shape
+    if h < 16 or w < 16:
+        return out
+
+    # 1. Suppress ultra-faint residual haze that breaks Amazon #FFFFFF borders
+    out[out <= 4] = 0
+
+    # 2. Remove tiny isolated border-touching Swin window artifacts via capped BFS
+    max_island_area = max(64, int(0.0004 * w * h))
+    tiny_solid_area = max(48, int(0.00012 * w * h))
+    visited = np.zeros((h, w), dtype=np.uint8)
+    border_mask = np.zeros((h, w), dtype=bool)
+    b = min(4, h // 4, w // 4)
+    border_mask[:b, :] = True
+    border_mask[h - b :, :] = True
+    border_mask[:, :b] = True
+    border_mask[:, w - b :] = True
+    seeds = np.argwhere(border_mask & (out >= 5))
+
+    for sy, sx in seeds:
+        sy_i, sx_i = int(sy), int(sx)
+        if visited[sy_i, sx_i]:
+            continue
+        stack = [(sy_i, sx_i)]
+        visited[sy_i, sx_i] = 1
+        comp = []
+        max_a = 0
+        exceeded = False
+        while stack:
+            cy, cx = stack.pop()
+            a_val = int(out[cy, cx])
+            if a_val > max_a:
+                max_a = a_val
+            comp.append((cy, cx))
+            if len(comp) > max_island_area:
+                exceeded = True
+                break
+            if cy > 0 and not visited[cy - 1, cx] and out[cy - 1, cx] >= 5:
+                visited[cy - 1, cx] = 1
+                stack.append((cy - 1, cx))
+            if cy + 1 < h and not visited[cy + 1, cx] and out[cy + 1, cx] >= 5:
+                visited[cy + 1, cx] = 1
+                stack.append((cy + 1, cx))
+            if cx > 0 and not visited[cy, cx - 1] and out[cy, cx - 1] >= 5:
+                visited[cy, cx - 1] = 1
+                stack.append((cy, cx - 1))
+            if cx + 1 < w and not visited[cy, cx + 1] and out[cy, cx + 1] >= 5:
+                visited[cy, cx + 1] = 1
+                stack.append((cy, cx + 1))
+        if not exceeded and (max_a < 220 or len(comp) < tiny_solid_area):
+            for cy, cx in comp:
+                out[cy, cx] = 0
+
+    # 3. Seal interior silkscreen alpha dips while keeping the full 0-6px outer
+    #    AA/defringe band, true holes, and large semi-transparent areas untouched
+    near_void = _dilate_binary_fast(out < 115, 6)
+    near_solid = _dilate_binary_fast(out >= 245, 10)
+    seal_mask = (~near_void) & near_solid & (out >= 145) & (out < 255)
+    out[seal_mask] = 255
+
+    return out
 
 
 class LamaWorker:
@@ -566,6 +662,7 @@ class GpuModelRuntime:
             ),
             dtype=np.uint8,
         )
+        alpha_full = sanitize_cutout_alpha(alpha_full)
         # Preserve original transparency if caller already masked regions
         orig_a = rgba_arr[:, :, 3].astype(np.uint16)
         rgba_arr[:, :, 3] = ((orig_a * alpha_full.astype(np.uint16) + 127) // 255).astype(np.uint8)

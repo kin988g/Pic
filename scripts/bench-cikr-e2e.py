@@ -15,6 +15,7 @@ Runs under `.venv-gpu\\Scripts\\python.exe` against shared local models (`E:\\co
 import argparse
 import base64
 import gc
+import importlib.util
 import json
 import math
 import os
@@ -22,6 +23,14 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+_SIDECAR_SPEC = importlib.util.spec_from_file_location(
+    "gpu_sidecar_mod", Path(__file__).resolve().parent / "gpu-sidecar.py"
+)
+_SIDECAR_MOD = importlib.util.module_from_spec(_SIDECAR_SPEC)
+assert _SIDECAR_SPEC and _SIDECAR_SPEC.loader
+_SIDECAR_SPEC.loader.exec_module(_SIDECAR_MOD)
+sanitize_cutout_alpha = _SIDECAR_MOD.sanitize_cutout_alpha
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
@@ -368,10 +377,12 @@ def run_ben2_cutout(sess, rgba: np.ndarray):
         Image.fromarray(alpha_small, mode="L").resize((w, h), Image.Resampling.BILINEAR),
         dtype=np.uint8,
     )
+    alpha_raw = alpha_full
+    alpha_clean = sanitize_cutout_alpha(alpha_full)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     res = rgba.copy()
-    res[:, :, 3] = alpha_full
-    return res, elapsed_ms
+    res[:, :, 3] = alpha_clean
+    return res, elapsed_ms, alpha_raw
 
 
 def run_esrgan_4x_to_2x(sess, rgba: np.ndarray, target_scale: int = 2):
@@ -690,6 +701,8 @@ def main():
     halo_df_clean_list = []
     black_halo_raw_bg_list = []
     black_halo_df_bg_list = []
+    silkscreen_raw_min_a = []
+    silkscreen_clean_min_a = []
     amazon_white_ok = 0
     alpha_exact_ok = 0
     vram_readings = {"before": vram_before}
@@ -703,8 +716,19 @@ def main():
         up_photo, t_up = run_esrgan_4x_to_2x(esr_sess, photo, target_scale=2)
         assert up_photo.shape == (1024, 1024, 4)
 
-        # 2. BEN2 FP16 native 1024px cutout
-        cut_rgba, t_cut = run_ben2_cutout(ben2_sess, up_photo)
+        # 2. BEN2 FP16 native 1024px cutout + shipped sanitize_cutout_alpha()
+        cut_rgba, t_cut, alpha_raw = run_ben2_cutout(ben2_sess, up_photo)
+        if label.startswith("cikr-black"):
+            # Measure interior bright white CIKR silkscreen alpha before vs after sanitizer
+            core_fg = (alpha_raw >= 150)
+            y_up = luma709(up_photo[:, :, :3])
+            # Center band of cylinder excluding outer edges where white studio backdrop sits
+            inner_box = np.zeros((1024, 1024), dtype=bool)
+            inner_box[320:700, 320:704] = True
+            bright_silk = inner_box & core_fg & (y_up > 140.0)
+            if np.any(bright_silk):
+                silkscreen_raw_min_a.append(int(np.min(alpha_raw[bright_silk])))
+                silkscreen_clean_min_a.append(int(np.min(cut_rgba[:, :, 3][bright_silk])))
 
         # 3. Actual shipped defringe.js unmixing (Template B calibrated strength=0.68)
         halo_raw_bg, halo_raw_clean = measure_dark_backdrop_halo(cut_rgba, (37, 50, 64))
@@ -812,6 +836,8 @@ def main():
             "black_halo_defringed_p95_med": round(float(np.median(black_halo_df_bg_list)), 1),
             "amazon_pure_white_pass": f"{amazon_white_ok}/{len(batch_inputs)}",
             "alpha_bit_exact_pass": f"{alpha_exact_ok}/{len(batch_inputs)}",
+            "black_cikr_silkscreen_min_alpha_raw": min(silkscreen_raw_min_a) if silkscreen_raw_min_a else None,
+            "black_cikr_silkscreen_min_alpha_sanitized": min(silkscreen_clean_min_a) if silkscreen_clean_min_a else None,
             "audit_strip": str(audit_img_path),
         },
     }
