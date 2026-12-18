@@ -1,7 +1,14 @@
-// Physical 2.5D Studio Relight & Ambient Environment Light Wrap engine.
-// Estimates surface normals from the cutout silhouette distance field fused
-// with luminance micro-relief, applying hue-preserving directional key light,
-// grazing-angle Fresnel rim light, and backdrop ambient light wrap.
+// Physical Studio Relight & Ambient Environment Light Wrap engine.
+// - Automatically routes to local RTX 3090 IC-Light (SD1.5 FP16 physical
+//   relighting) when GPU Sidecar is connected with `relight` capability.
+// - Seamlessly falls back to built-in 2.5D silhouette distance-field normal +
+//   micro-relief studio relighting & ambient light wrap when offline.
+
+import {
+  bytesToBase64,
+  hasBridgeCapability,
+  invokeBridgeTask,
+} from "./ai-bridge.js";
 
 const VALID_PRESETS = new Set(["off", "dark-rim", "studio-soft", "sculpt"]);
 
@@ -350,6 +357,100 @@ export function applyRelight(
   return rgba;
 }
 
+const RELIGHT_CACHE_LIMIT = 8;
+const relightCache = new Map();
+let activeRelightEngine = "local-2.5d";
+
+function fingerprintRgba(rgba, width, height) {
+  let h = 2166136261 ^ width ^ (height << 16);
+  const step = Math.max(4, Math.floor(rgba.length / 256) & ~3);
+  for (let i = 0; i < rgba.length; i += step) {
+    h = Math.imul(h ^ rgba[i], 16777619);
+    h = Math.imul(h ^ rgba[i + 1], 16777619);
+    h = Math.imul(h ^ rgba[i + 2], 16777619);
+    h = Math.imul(h ^ rgba[i + 3], 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
+export function clearRelightCache() {
+  relightCache.clear();
+}
+
+export function lastRelightEngine() {
+  return activeRelightEngine;
+}
+
+/**
+ * Smart async relight entry point:
+ * - Uses local RTX 3090 IC-Light physical relighting via GPU Sidecar when
+ *   connected (`hasBridgeCapability("relight")`), with bounded LRU caching.
+ * - Transparently falls back to instant local 2.5D studio relight otherwise.
+ */
+export async function applyRelightSmart(
+  rgba,
+  width,
+  height,
+  settings,
+  envColor = [255, 255, 255],
+) {
+  const cfg = normalizeRelight(settings);
+  if (!activeRelight(cfg) || width <= 0 || height <= 0) {
+    return { engine: "off", rgba };
+  }
+
+  if (hasBridgeCapability("relight")) {
+    const env = Array.isArray(envColor) ? envColor : parseHexRgb(envColor);
+    const key = [
+      width,
+      height,
+      cfg.preset,
+      cfg.strength,
+      cfg.angle,
+      cfg.rim,
+      cfg.wrap,
+      env.join(","),
+      fingerprintRgba(rgba, width, height),
+    ].join("|");
+
+    const cached = relightCache.get(key);
+    if (cached && cached.length === rgba.length) {
+      relightCache.delete(key);
+      relightCache.set(key, cached);
+      rgba.set(cached);
+      activeRelightEngine = "ic-light";
+      return { engine: "ic-light", cached: true, rgba };
+    }
+
+    const res = await invokeBridgeTask("relight", {
+      width,
+      height,
+      rgbaBase64: bytesToBase64(rgba),
+      preset: cfg.preset,
+      strength: cfg.strength,
+      angle: cfg.angle,
+      rim: cfg.rim,
+      wrap: cfg.wrap,
+      envColor: env,
+    });
+
+    if (res && res.rgba.length === rgba.length) {
+      rgba.set(res.rgba);
+      relightCache.set(key, new Uint8ClampedArray(res.rgba));
+      while (relightCache.size > RELIGHT_CACHE_LIMIT) {
+        const oldest = relightCache.keys().next().value;
+        relightCache.delete(oldest);
+      }
+      activeRelightEngine = "ic-light";
+      return { engine: "ic-light", elapsedMs: res.elapsedMs, rgba };
+    }
+  }
+
+  applyRelight(rgba, width, height, cfg, envColor);
+  activeRelightEngine = "local-2.5d";
+  return { engine: "local-2.5d", rgba };
+}
+
 export function setupRelight(container, refresh) {
   container.innerHTML = `<details class="relight-panel">
     <summary>影棚重打光与融合 <small></small></summary>
@@ -365,7 +466,7 @@ export function setupRelight(container, refresh) {
         <label>光源方向<input type="range" aria-label="光源方向" data-relight="angle" min="-180" max="180" step="5"><output></output></label>
         <label>边缘轮廓光<input type="range" aria-label="边缘轮廓光" data-relight="rim" min="0" max="100" step="1"><output></output></label>
         <label>背景环境光融合<input type="range" aria-label="背景环境光融合" data-relight="wrap" min="0" max="100" step="1"><output></output></label>
-        <small>基于 2.5D 轮廓法线与背景环境色实时重打光，消除深/浅底抠图贴纸感，保留原色相与透明边缘。</small>
+        <small data-relight="hint">连接本机 RTX 3090 Sidecar 时自动启用 IC-Light 真物理重打光（含轮廓高光与金属反射，保留原图清晰文字与边缘）；离线时自动回退本地 2.5D 影棚塑光。</small>
       </div>
     </div>
   </details>`;

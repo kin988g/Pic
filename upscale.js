@@ -1,4 +1,9 @@
 import { modelManager } from "./onnx-pool.js";
+import {
+  bytesToBase64,
+  hasBridgeCapability,
+  invokeBridgeTask,
+} from "./ai-bridge.js";
 import { isValidOnnxHeader } from "./model-spec.js";
 
 export const UPSCALE_MAX_EDGE = 2400;
@@ -983,12 +988,13 @@ export async function upscaleSource(
   const cfg = normalizeUpscale(settings);
   if (!shouldUpscale(srcW, srcH, targetSize, cfg.mode)) return source;
 
-  const model = await resolveLoadedWeights();
+  const useBridge = hasBridgeCapability("upscale");
+  const model = useBridge ? null : await resolveLoadedWeights();
   const keyObj =
     cacheKey && (typeof cacheKey === "object" || typeof cacheKey === "function")
       ? cacheKey
       : source;
-  const sig = `${srcW}x${srcH}|d${cfg.denoise}|s${cfg.scale}|${model ? model.id : "edge2x"}`;
+  const sig = `${srcW}x${srcH}|d${cfg.denoise}|s${cfg.scale}|${useBridge ? "cuda-sr" : model ? model.id : "edge2x"}`;
 
   let bySig = resultCache.get(keyObj);
   if (bySig?.has(sig)) {
@@ -1010,17 +1016,33 @@ export async function upscaleSource(
     const srcRgba = readSourceRgba(source, workW, workH);
 
     let result = null;
-    if (model) {
-      try {
-        result = await runOnnxTiled2x(
-          srcRgba,
-          workW,
-          workH,
-          cfg.denoise,
-          model,
-        );
-      } catch (err) {
-        console.warn("ONNX 超分推理失败，已回退到内置边缘定向 2× 超分", err);
+    if (useBridge) {
+      const bridge = await invokeBridgeTask("upscale", {
+        width: workW,
+        height: workH,
+        targetScale: 2,
+        rgbaBase64: bytesToBase64(srcRgba),
+      });
+      if (bridge && bridge.rgba.length === bridge.width * bridge.height * 4) {
+        currentDevice = bridge.provider?.includes("CUDA") ? "cuda" : "sidecar";
+        currentModelScale = 4;
+        result = { data: bridge.rgba, width: bridge.width, height: bridge.height };
+      }
+    }
+    if (!result) {
+      const localModel = model || (await resolveLoadedWeights());
+      if (localModel) {
+        try {
+          result = await runOnnxTiled2x(
+            srcRgba,
+            workW,
+            workH,
+            cfg.denoise,
+            localModel,
+          );
+        } catch (err) {
+          console.warn("ONNX 超分推理失败，已回退到内置边缘定向 2× 超分", err);
+        }
       }
     }
     if (!result) {

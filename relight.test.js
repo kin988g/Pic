@@ -4,11 +4,14 @@ import {
   DEFAULT_RELIGHT,
   activeRelight,
   applyRelight,
+  applyRelightSmart,
+  clearRelightCache,
   computeInteriorDistance,
   normalizeRelight,
   parseHexRgb,
   resolveEnvColor,
 } from "./relight.js";
+import { setBridgeConfig, refreshBridgeStatus } from "./ai-bridge.js";
 
 test("normalizeRelight preserves backward-compatible off default and clamps ranges", () => {
   assert.deepEqual(normalizeRelight(undefined), DEFAULT_RELIGHT);
@@ -108,4 +111,86 @@ test("applyRelight adds directional shading + rim separation while keeping alpha
   const offBuf = copy.slice();
   applyRelight(offBuf, w, h, { preset: "off" }, [28, 32, 40]);
   assert.deepEqual([...offBuf], [...copy]);
+});
+
+test("applyRelightSmart routes to RTX 3090 IC-Light with LRU caching and falls back cleanly when offline", async () => {
+  clearRelightCache();
+  const w = 4,
+    h = 4;
+  const src = new Uint8ClampedArray(w * h * 4).fill(200);
+  // Offline fallback uses local 2.5D relight
+  setBridgeConfig({ enabled: false });
+  const bufLocal = src.slice();
+  const rLocal = await applyRelightSmart(
+    bufLocal,
+    w,
+    h,
+    { preset: "dark-rim" },
+    [28, 32, 40],
+  );
+  assert.equal(rLocal.engine, "local-2.5d");
+
+  // Online IC-Light sidecar routes to /v1/relight and caches repeat calls
+  let postCount = 0;
+  const fakeRelit = new Uint8ClampedArray(w * h * 4).fill(144);
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (url.endsWith("/health")) {
+      return {
+        ok: true,
+        json: async () => ({
+          version: "2.0.0",
+          device: "RTX 3090",
+          provider: "CUDAExecutionProvider",
+          capabilities: ["relight"],
+          models: { relight: "ic-light-sd15-fc" },
+        }),
+      };
+    }
+    postCount++;
+    return {
+      ok: true,
+      headers: new Headers({
+        "x-image-width": String(w),
+        "x-image-height": String(h),
+        "x-provider": "PyTorch-CUDA-ICLight",
+        "x-elapsed-ms": "1150",
+      }),
+      arrayBuffer: async () => fakeRelit.buffer,
+    };
+  };
+  try {
+    setBridgeConfig({ enabled: true, endpoint: "http://127.0.0.1:7865" });
+    await refreshBridgeStatus();
+
+    const buf1 = src.slice();
+    const r1 = await applyRelightSmart(
+      buf1,
+      w,
+      h,
+      { preset: "dark-rim" },
+      [28, 32, 40],
+    );
+    assert.equal(r1.engine, "ic-light");
+    assert.equal(buf1[0], 144);
+    assert.equal(postCount, 1);
+
+    // Identical image + settings hits LRU cache with zero extra HTTP call
+    const buf2 = src.slice();
+    const r2 = await applyRelightSmart(
+      buf2,
+      w,
+      h,
+      { preset: "dark-rim" },
+      [28, 32, 40],
+    );
+    assert.equal(r2.engine, "ic-light");
+    assert.equal(r2.cached, true);
+    assert.equal(buf2[0], 144);
+    assert.equal(postCount, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+    setBridgeConfig({ enabled: false });
+    clearRelightCache();
+  }
 });

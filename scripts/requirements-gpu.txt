@@ -1,0 +1,11 @@
+# Pic Local RTX 3090 / NVIDIA CUDA 12 GPU Sidecar dependencies
+# Install into isolated .venv-gpu:
+#   uv venv .venv-gpu --python 3.11
+#   uv pip install --python .venv-gpu\Scripts\python.exe -r scripts/requirements-gpu.txt
+onnxruntime-gpu==1.23.2
+numpy>=1.26,<3
+pillow>=10.0
+nvidia-cuda-runtime-cu12
+nvidia-cublas-cu12
+nvidia-cudnn-cu12
+nvidia-cufft-cu12

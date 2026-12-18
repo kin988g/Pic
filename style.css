@@ -771,6 +771,16 @@ body:has(#welcome:not([hidden])) header :is(#gallery, #scope, #save) {
   background: #f0f7ff;
   border-color: #bfd7f8;
 }
+#models .gpu-bridge {
+  background: #f4fbf6;
+  border-color: #bfe4ca;
+}
+#models .gpu-bridge code {
+  font-size: 11px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.06);
+}
 #cleanup .cleanup-inpaint-actions button {
   padding: 5px 9px;
   font-size: 12px;

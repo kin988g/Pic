@@ -1,4 +1,9 @@
 import { modelManager } from "./onnx-pool.js";
+import {
+  bytesToBase64,
+  hasBridgeCapability,
+  invokeBridgeTask,
+} from "./ai-bridge.js";
 import { isValidOnnxHeader } from "./model-spec.js";
 
 const CACHE_NAME = "pic-inpaint-models-v1";
@@ -1199,7 +1204,18 @@ export async function inpaintRegions(sourceCanvas, regions, options = {}) {
     }
 
     let repairedSmall = null;
-    if (useOnnx && cachedWeights?.blob) {
+    if (!forceDiffusion && hasBridgeCapability("inpaint")) {
+      const bridge = await invokeBridgeTask("inpaint", {
+        width: workW,
+        height: workH,
+        rgbaBase64: bytesToBase64(workRgba),
+        maskBase64: bytesToBase64(workMask),
+      });
+      if (bridge && bridge.rgba.length === workW * workH * 4) {
+        repairedSmall = bridge.rgba;
+      }
+    }
+    if (!repairedSmall && useOnnx && cachedWeights?.blob) {
       try {
         await modelManager.acquire("inpaint");
         const rgbaCopy = new Uint8ClampedArray(workRgba);

@@ -12,6 +12,11 @@ import {
 } from "./model-spec.js";
 import { decodePhoto } from "./decode.js";
 import { modelManager } from "./onnx-pool.js";
+import {
+  bytesToBase64,
+  hasBridgeCapability,
+  invokeBridgeTask,
+} from "./ai-bridge.js";
 
 const engines = {};
 let counter = 0;
@@ -248,9 +253,14 @@ export async function clearWeights(targetId) {
 
 export function modelReady(model) {
   if (model === "lite") return true;
+  if (hasBridgeCapability("cutout", model)) return true;
   return Object.keys(weights)
     .concat([...stored])
     .some((id) => variants[id]?.model === model);
+}
+
+export function resetCutoutCache() {
+  Object.keys(models).forEach(resetCache);
 }
 
 export const lastDevice = () => device;
@@ -314,6 +324,22 @@ async function resolveWeights(model) {
 async function predict(rgba, model) {
   if (model === "lite")
     return (await submit("u2net", { rgba, model }, [rgba.buffer])).alpha;
+  const spec = models[model];
+  if (isHDModel(model) && hasBridgeCapability("cutout", model)) {
+    const size = spec.size;
+    const bridge = await invokeBridgeTask("cutout", {
+      width: size,
+      height: size,
+      model,
+      rgbaBase64: bytesToBase64(rgba),
+    });
+    if (bridge && bridge.rgba.length === size * size * 4) {
+      const alpha = new Uint8ClampedArray(size * size);
+      for (let i = 0; i < alpha.length; i++) alpha[i] = bridge.rgba[i * 4 + 3];
+      device = bridge.provider?.includes("CUDA") ? "cuda" : "sidecar";
+      return alpha;
+    }
+  }
   const variant = await resolveWeights(model);
   if (!isHDModel(model)) {
     const reply = await submit(
@@ -324,7 +350,6 @@ async function predict(rgba, model) {
     return reply.alpha;
   }
   await modelManager.acquire(HD_ENGINE);
-  const spec = models[model];
   const reply = await submit(
     HD_ENGINE,
     {

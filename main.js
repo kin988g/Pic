@@ -16,7 +16,8 @@ import {
   setupRelight,
   normalizeRelight,
   activeRelight,
-  applyRelight,
+  applyRelightSmart,
+  clearRelightCache,
   resolveEnvColor,
 } from "./relight";
 import {
@@ -289,7 +290,14 @@ import {
   clearWeights,
   modelReady,
   lastDevice,
+  resetCutoutCache,
 } from "./cutout";
+import {
+  getBridgeConfig,
+  setBridgeConfig,
+  refreshBridgeStatus,
+  getBridgeStatus,
+} from "./ai-bridge";
 import { normalizeModel, variants, detectGPU, recommend } from "./model-spec";
 
 const keys =
@@ -367,7 +375,14 @@ async function describeWeights(message = "") {
           .join("、")
       : "",
     shownDevice
-      ? "当前推理：" + (shownDevice === "webgpu" ? "WebGPU" : "CPU，较慢")
+      ? "当前推理：" +
+        (shownDevice === "cuda"
+          ? "本机独显 CUDA"
+          : shownDevice === "webgpu"
+            ? "WebGPU"
+            : shownDevice === "sidecar"
+              ? "本机 Sidecar"
+              : "CPU，较慢")
       : "",
   ]
     .filter(Boolean)
@@ -480,6 +495,70 @@ if ($("localPackSync")) {
   };
 }
 describeWeights();
+{
+  const onEl = $("gpuBridgeOn");
+  const urlEl = $("gpuBridgeUrl");
+  const testBtn = $("gpuBridgeTest");
+  const badgeEl = $("gpuBridgeBadge");
+  const statusEl = $("gpuBridgeStatus");
+  if (onEl && urlEl && testBtn) {
+    const syncBridgeUI = (st) => {
+      const cfg = getBridgeConfig();
+      onEl.checked = cfg.enabled;
+      urlEl.value = cfg.endpoint;
+      if (!cfg.enabled) {
+        badgeEl.className = "license-badge";
+        badgeEl.textContent = "未启用";
+        statusEl.textContent = "未开启（当前使用浏览器本地引擎）";
+        return;
+      }
+      if (st?.ok) {
+        badgeEl.className = "license-badge commercial";
+        badgeEl.textContent = st.provider?.includes("CUDA")
+          ? "CUDA 已连接"
+          : "已连接";
+        const cutouts = (st.models?.cutout || []).join(" / ") || "无";
+        statusEl.textContent = `已连接 ${st.device}（${st.latencyMs}ms）· 抠图：${cutouts} · 支持：${(st.capabilities || []).join(", ")}`;
+      } else {
+        badgeEl.className = "license-badge noncommercial";
+        badgeEl.textContent = "离线";
+        statusEl.textContent = `未连上 ${cfg.endpoint}（${st?.reason || "请先启动 start-3090-sidecar.ps1"}），将自动回退浏览器本地引擎`;
+      }
+    };
+    const probeAndApply = async (shouldPreview = false) => {
+      setBridgeConfig({ enabled: onEl.checked, endpoint: urlEl.value });
+      if (!onEl.checked) {
+        syncBridgeUI(null);
+        resetCutoutCache();
+        clearRelightCache();
+        if (shouldPreview) preview();
+        return;
+      }
+      testBtn.disabled = true;
+      statusEl.textContent = "正在探测本机 GPU Sidecar…";
+      try {
+        const st = await refreshBridgeStatus();
+        syncBridgeUI(st);
+        resetCutoutCache();
+        clearRelightCache();
+        if (shouldPreview) preview();
+      } finally {
+        testBtn.disabled = false;
+      }
+    };
+    onEl.onchange = () => probeAndApply(true);
+    testBtn.onclick = () => probeAndApply(true);
+    urlEl.onchange = () => {
+      setBridgeConfig({ endpoint: urlEl.value });
+      if (onEl.checked) probeAndApply(true);
+    };
+    if (getBridgeConfig().enabled) {
+      probeAndApply(false);
+    } else {
+      syncBridgeUI(getBridgeStatus());
+    }
+  }
+}
 let mask = [];
 function capture() {
   return {
@@ -896,7 +975,7 @@ async function render(
     function inspectPhoto(subject) {
       if (!base) warnings.push(...photoWarnings(originalImage, subject));
     }
-    function prepare(width, height) {
+    async function prepare(width, height) {
       const temp = surface(img, width, height, d);
       const t = temp.getContext("2d", { willReadFrequently: true });
       if (hasCleanup && d.mode !== "keep")
@@ -914,7 +993,7 @@ async function render(
       }
       if (activeRelight(d.relight)) {
         const pixels = t.getImageData(0, 0, width, height);
-        applyRelight(
+        await applyRelightSmart(
           pixels.data,
           width,
           height,
@@ -1013,7 +1092,7 @@ async function render(
             }
             if (activeRelight(d.relight)) {
               const pixels = t.getImageData(0, 0, tw, th);
-              applyRelight(
+              await applyRelightSmart(
                 pixels.data,
                 tw,
                 th,
@@ -1121,7 +1200,7 @@ async function render(
       }
       if (d.trim) {
         const ratio = Math.min(1, 2000 / Math.max(img.width, img.height));
-        let temp = prepare(
+        let temp = await prepare(
           Math.max(1, Math.round(img.width * ratio)),
           Math.max(1, Math.round(img.height * ratio)),
         );
@@ -1141,7 +1220,7 @@ async function render(
       }
       if (d.deskew?.enabled) {
         const ratio = Math.min(1, 2000 / Math.max(img.width, img.height));
-        let temp = prepare(
+        let temp = await prepare(
           Math.max(1, Math.round(img.width * ratio)),
           Math.max(1, Math.round(img.height * ratio)),
         );
@@ -1165,7 +1244,7 @@ async function render(
         activeRelight(d.relight) ||
         (hasCleanup && d.mode !== "keep")
       ) {
-        const temp = prepare(
+        const temp = await prepare(
           Math.max(1, Math.round(rect[2])),
           Math.max(1, Math.round(rect[3])),
         );

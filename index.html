@@ -118,6 +118,32 @@
             <button type="button" id="localPackSync">一键载入全部本机模型</button>
           </div>
         </div>
+        <div id="gpuBridge" class="model-group gpu-bridge">
+          <div class="model-group-head">
+            <strong>本机独显 CUDA 加速（RTX 3090 Sidecar）</strong>
+            <span id="gpuBridgeBadge" class="license-badge">未连接</span>
+          </div>
+          <small>
+            运行 <code>scripts/start-3090-sidecar.ps1</code> 后开启，直接用本机 CUDA
+            Tensor Cores 0.2s 跑满 BEN2 FP16 / BiRefNet FP16 / IS-Net / MI-GAN /
+            Real-ESRGAN 4×→2×；未启动时自动回退浏览器本地引擎。
+          </small>
+          <label
+            ><input type="checkbox" id="gpuBridgeOn" />启用本机 GPU Sidecar
+            加速</label
+          >
+          <div class="model-actions">
+            <input
+              type="url"
+              id="gpuBridgeUrl"
+              aria-label="本机 GPU 服务地址"
+              value="http://127.0.0.1:7865"
+              style="flex: 1; min-width: 140px"
+            />
+            <button type="button" id="gpuBridgeTest">检测连接</button>
+          </div>
+          <small id="gpuBridgeStatus" role="status"></small>
+        </div>
         <div class="model-group">
           <div class="model-group-head">
             <strong>可商用高精度模型（BEN2 / BiRefNet / IS-Net 本地载入）</strong>

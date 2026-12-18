@@ -2,9 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   DEFAULT_BRIDGE_CONFIG,
+  bytesToBase64,
+  getBridgeConfig,
+  hasBridgeCapability,
   invokeBridgeTask,
   normalizeBridgeConfig,
   probeBridgeHealth,
+  refreshBridgeStatus,
+  setBridgeConfig,
   validateBridgeUrl,
 } from "./ai-bridge.js";
 
@@ -34,24 +39,36 @@ test("normalizeBridgeConfig clamps timeout and defaults to disabled", () => {
   assert.equal(cfg.token, "secret");
 });
 
-test("probeBridgeHealth and invokeBridgeTask return structured data and degrade gracefully when offline", async () => {
-  const health = await probeBridgeHealth(
-    { enabled: true, endpoint: "http://127.0.0.1:7865" },
-    async (url) => {
-      assert.equal(url, "http://127.0.0.1:7865/health");
-      return {
-        ok: true,
-        json: async () => ({
-          version: "2.1",
-          device: "RTX 4090",
-          capabilities: ["relight", "inpaint", "unknown-cap"],
-        }),
-      };
-    },
-  );
+test("probeBridgeHealth, runtime status, bytesToBase64, and invokeBridgeTask work with graceful offline fallback", async () => {
+  assert.equal(bytesToBase64(new Uint8Array([1, 2, 3, 255])), "AQID/w==");
+
+  setBridgeConfig({ enabled: true, endpoint: "http://127.0.0.1:7865" });
+  const health = await refreshBridgeStatus(async (url) => {
+    assert.equal(url, "http://127.0.0.1:7865/health");
+    return {
+      ok: true,
+      json: async () => ({
+        version: "2.0.0",
+        device: "NVIDIA GeForce RTX 3090 (24GB CUDA)",
+        provider: "CUDAExecutionProvider",
+        vramMB: 24576,
+        capabilities: ["cutout", "relight", "inpaint", "unknown-cap"],
+        models: { cutout: ["ben2", "birefnet", "isnet"] },
+      }),
+    };
+  });
   assert.equal(health.ok, true);
-  assert.equal(health.device, "RTX 4090");
-  assert.deepEqual(health.capabilities, ["relight", "inpaint"]);
+  assert.equal(health.vramMB, 24576);
+  assert.deepEqual(health.capabilities, ["cutout", "relight", "inpaint"]);
+  assert.equal(hasBridgeCapability("cutout", "ben2"), true);
+  assert.equal(hasBridgeCapability("cutout", "rmbg"), false);
+  assert.equal(hasBridgeCapability("inpaint"), true);
+  assert.equal(hasBridgeCapability("upscale"), false);
+  assert.equal(getBridgeConfig().enabled, true);
+
+  // Clean up runtime state so other tests stay isolated
+  setBridgeConfig({ enabled: false });
+  assert.equal(hasBridgeCapability("cutout", "ben2"), false);
 
   // Graceful null fallback when disabled or unreachable
   assert.equal(
@@ -81,12 +98,19 @@ test("probeBridgeHealth and invokeBridgeTask return structured data and degrade 
       assert.equal(init.headers.Authorization, "Bearer tk");
       return {
         ok: true,
-        headers: new Headers({ "x-image-width": "2", "x-image-height": "2" }),
+        headers: new Headers({
+          "x-image-width": "2",
+          "x-image-height": "2",
+          "x-provider": "CUDAExecutionProvider",
+          "x-elapsed-ms": "120",
+        }),
         arrayBuffer: async () => outRgba.buffer,
       };
     },
   );
   assert.equal(okRes.width, 2);
   assert.equal(okRes.height, 2);
+  assert.equal(okRes.provider, "CUDAExecutionProvider");
+  assert.equal(okRes.elapsedMs, 120);
   assert.equal(okRes.rgba[0], 180);
 });

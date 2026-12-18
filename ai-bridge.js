@@ -1,9 +1,11 @@
-// Optional local GPU / high-tier external AI Sidecar bridge protocol
-// (supports IC-Light relighting, FLUX-Fill / LaMa-large inpainting, SUPIR/4x SR).
+// Optional local RTX 3090 / CUDA GPU Sidecar bridge protocol
+// (accelerates BEN2 FP16, BiRefNet FP16, IS-Net, MI-GAN, Real-ESRGAN 4x->2x,
+// and optional IC-Light relighting over loopback HTTP).
 // Strict URL allowlist (localhost / 127.0.0.1 / HTTPS) + automatic graceful
-// fallback to built-in browser engines whenever sidecar is offline.
+// fallback to built-in browser WebGPU/WASM engines whenever sidecar is offline.
 
 const ALLOWED_TASKS = new Set(["relight", "inpaint", "upscale", "cutout"]);
+const STORAGE_KEY = "pic-studio.gpu-bridge.v1";
 
 export const DEFAULT_BRIDGE_CONFIG = Object.freeze({
   enabled: false,
@@ -11,6 +13,66 @@ export const DEFAULT_BRIDGE_CONFIG = Object.freeze({
   token: "",
   timeoutMs: 30_000,
 });
+
+let runtimeConfig = loadStoredBridgeConfig();
+let runtimeStatus = null; // { ok, device, provider, capabilities, models, latencyMs }
+
+function loadStoredBridgeConfig() {
+  try {
+    const raw = globalThis.localStorage?.getItem(STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_BRIDGE_CONFIG };
+    return normalizeBridgeConfig(JSON.parse(raw));
+  } catch {
+    return { ...DEFAULT_BRIDGE_CONFIG };
+  }
+}
+
+export function getBridgeConfig() {
+  return { ...runtimeConfig };
+}
+
+export function setBridgeConfig(next) {
+  runtimeConfig = normalizeBridgeConfig({ ...runtimeConfig, ...(next || {}) });
+  if (!runtimeConfig.enabled) runtimeStatus = null;
+  try {
+    globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify(runtimeConfig));
+  } catch {
+    // Ignore private-mode storage restrictions.
+  }
+  return getBridgeConfig();
+}
+
+export function getBridgeStatus() {
+  return runtimeStatus ? { ...runtimeStatus } : null;
+}
+
+export function hasBridgeCapability(task, modelName = null) {
+  if (!runtimeConfig.enabled || !runtimeStatus?.ok) return false;
+  if (!runtimeStatus.capabilities?.includes(task)) return false;
+  if (task === "cutout" && modelName) {
+    const list = runtimeStatus.models?.cutout;
+    if (Array.isArray(list) && list.length > 0) {
+      return list.includes(modelName);
+    }
+  }
+  return true;
+}
+
+export function bytesToBase64(bytes) {
+  const u8 =
+    bytes instanceof Uint8Array
+      ? bytes
+      : new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (typeof Buffer === "function") {
+    return Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength).toString("base64");
+  }
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < u8.length; i += chunk) {
+    binary += String.fromCharCode(...u8.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
 
 export function validateBridgeUrl(rawUrl) {
   if (typeof rawUrl !== "string" || !rawUrl.trim()) {
@@ -61,7 +123,7 @@ function buildHeaders(token, extra = {}) {
 }
 
 export async function probeBridgeHealth(
-  config,
+  config = runtimeConfig,
   fetchImpl = globalThis.fetch,
 ) {
   const cfg = normalizeBridgeConfig(config);
@@ -77,7 +139,7 @@ export async function probeBridgeHealth(
     const res = await fetchImpl(`${check.url}/health`, {
       method: "GET",
       headers: buildHeaders(cfg.token),
-      signal: AbortSignal.timeout(Math.min(cfg.timeoutMs, 8000)),
+      signal: AbortSignal.timeout(Math.min(cfg.timeoutMs, 5000)),
     });
     const latencyMs = Date.now() - start;
     if (!res?.ok) {
@@ -96,6 +158,9 @@ export async function probeBridgeHealth(
       ok: true,
       version: String(body?.version || "1.0"),
       device: String(body?.device || "gpu"),
+      provider: String(body?.provider || ""),
+      vramMB: Number(body?.vramMB || 0),
+      models: body?.models && typeof body.models === "object" ? body.models : {},
       capabilities,
       latencyMs,
     };
@@ -109,15 +174,22 @@ export async function probeBridgeHealth(
   }
 }
 
+export async function refreshBridgeStatus(fetchImpl = globalThis.fetch) {
+  const status = await probeBridgeHealth(runtimeConfig, fetchImpl);
+  runtimeStatus = status;
+  return status;
+}
+
 /**
  * Invoke a high-tier sidecar GPU task (`/v1/{task}`).
- * Returns `{ rgba: Uint8ClampedArray, width, height }` on success, or `null`
- * (signaling callers to fall back seamlessly to local browser engines).
+ * Returns `{ rgba: Uint8ClampedArray, width, height, provider, elapsedMs }`
+ * on success, or `null` (signaling callers to fall back seamlessly to local
+ * browser engines).
  */
 export async function invokeBridgeTask(
   task,
   payload,
-  config,
+  config = runtimeConfig,
   fetchImpl = globalThis.fetch,
 ) {
   if (!ALLOWED_TASKS.has(task)) {
@@ -139,6 +211,8 @@ export async function invokeBridgeTask(
     if (!res?.ok) return null;
     const width = Number(res.headers?.get?.("x-image-width") || payload?.width || 0);
     const height = Number(res.headers?.get?.("x-image-height") || payload?.height || 0);
+    const provider = res.headers?.get?.("x-provider") || "";
+    const elapsedMs = Number(res.headers?.get?.("x-elapsed-ms") || 0);
     const buf = await res.arrayBuffer();
     if (!(width > 0 && height > 0) || buf.byteLength !== width * height * 4) {
       return null;
@@ -147,6 +221,8 @@ export async function invokeBridgeTask(
       rgba: new Uint8ClampedArray(buf),
       width,
       height,
+      provider,
+      elapsedMs,
     };
   } catch {
     return null;

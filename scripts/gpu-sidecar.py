@@ -1,52 +1,524 @@
 #!/usr/bin/env python3
 """
-Pic Local GPU Sidecar Server (Reference Implementation for P2 ai-bridge.js)
+Pic Local RTX 3090 / CUDA GPU Sidecar Server
 
-Exposes a local loopback-only HTTP server on http://127.0.0.1:7865:
-  GET  /health       -> JSON capability manifest (version, device, capabilities)
-  POST /v1/relight   -> Studio relighting endpoint (pluggable IC-Light / PyTorch hook)
-  POST /v1/inpaint   -> High-res generative inpainting endpoint (pluggable FLUX-Fill / LaMa hook)
-  POST /v1/upscale   -> High-tier super-resolution endpoint (pluggable SUPIR / Real-ESRGAN hook)
+Runs the downloaded commercial ONNX models in `models/` directly on local NVIDIA
+GPU Tensor Cores via onnxruntime-gpu (CUDAExecutionProvider), unlocking:
+  - BEN2 1024px FP16 (MIT)      ~0.15-0.30s / image on RTX 3090
+  - BiRefNet-lite 1024px FP16   ~0.10-0.25s / image on RTX 3090
+  - IS-Net 1024px (Apache-2.0)  ~0.10-0.20s / image on RTX 3090
+  - MI-GAN 512px Inpaint (MIT)  ~0.04-0.08s / ROI   on RTX 3090
+  - Real-ESRGAN 4x->2x (BSD-3)  ~0.08-0.20s / image on RTX 3090
+
+Endpoints (loopback-only by default: http://127.0.0.1:7865):
+  GET  /health       -> JSON capability & GPU status manifest
+  POST /v1/cutout    -> High-res GPU matting (returns RGBA with updated alpha)
+  POST /v1/inpaint   -> Neural ROI inpainting (returns RGBA)
+  POST /v1/upscale   -> 4x->2x super-sampling upscale (returns 2x RGBA)
+  POST /v1/relight   -> Relight extension hook (passthrough / optional IC-Light)
 
 Usage:
-  python scripts/gpu-sidecar.py --host 127.0.0.1 --port 7865
+  .venv-gpu\\Scripts\\python.exe scripts/gpu-sidecar.py --port 7865
 """
 
 import argparse
 import base64
 import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
+
+IMAGENET_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_STD = (0.229, 0.224, 0.225)
 
 
-def detect_device():
+def register_windows_cuda_dlls():
+    """Add pip-installed nvidia CUDA/cuDNN DLL folders on Windows before importing ort."""
+    if os.name != "nt":
+        return
+    roots = set()
+    for sp in sys.path:
+        if not sp:
+            continue
+        nv = Path(sp) / "nvidia"
+        if nv.is_dir():
+            for sub in nv.iterdir():
+                for leaf in ("bin", "lib"):
+                    p = sub / leaf
+                    if p.is_dir():
+                        roots.add(str(p))
+    for d in sorted(roots):
+        try:
+            os.add_dll_directory(d)
+        except Exception:
+            pass
+        os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+
+
+register_windows_cuda_dlls()
+
+try:
+    import numpy as np
+    from PIL import Image
+except ImportError as exc:
+    np = None  # type: ignore
+    Image = None  # type: ignore
+    _CORE_IMPORT_ERR = str(exc)
+else:
+    _CORE_IMPORT_ERR = ""
+
+try:
+    import onnxruntime as ort
+
+    if hasattr(ort, "preload_dlls"):
+        try:
+            ort.preload_dlls()
+        except Exception:
+            pass
+except ImportError as exc:
+    ort = None  # type: ignore
+    _ORT_IMPORT_ERR = str(exc)
+else:
+    _ORT_IMPORT_ERR = ""
+
+
+def query_nvidia_gpu():
     try:
-        import torch  # type: ignore
-
-        if torch.cuda.is_available():
-            return f"cuda:{torch.cuda.get_device_name(0)}"
-        if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
-            return "mps"
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        ).decode("utf-8", errors="ignore").strip()
+        if out:
+            first = out.splitlines()[0]
+            parts = [p.strip() for p in first.split(",")]
+            name = parts[0]
+            vram = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+            return name, vram
     except Exception:
         pass
-    return "cpu-passthrough"
+    return "CPU", 0
 
 
-def make_handler(token: str, device: str):
+def discover_models(models_dir: Path):
+    found = {"cutout": {}, "inpaint": None, "upscale": None, "iclight": None}
+    if not models_dir.is_dir():
+        return found
+    for p in sorted(models_dir.glob("*.onnx")):
+        name = p.name.lower()
+        if re.search(r"ben[-_]?2", name) and "ben2" not in found["cutout"]:
+            found["cutout"]["ben2"] = p
+        elif "birefnet" in name and "birefnet" not in found["cutout"]:
+            found["cutout"]["birefnet"] = p
+        elif re.search(r"is[-_]?net", name) and "isnet" not in found["cutout"]:
+            found["cutout"]["isnet"] = p
+        elif re.search(r"(migan|lama|inpaint)", name) and found["inpaint"] is None:
+            found["inpaint"] = p
+        elif re.search(r"(realesr|esrgan|span|swin2sr|upscale)", name) and found["upscale"] is None:
+            found["upscale"] = p
+    ic_dir = models_dir / "ic-light"
+    if (
+        (ic_dir / "iclight_sd15_fc.safetensors").is_file()
+        and (ic_dir / "sd15" / "unet" / "diffusion_pytorch_model.fp16.safetensors").is_file()
+    ):
+        found["iclight"] = ic_dir
+    return found
+
+
+def find_iclight_python(explicit: str = ""):
+    candidates = []
+    if explicit:
+        candidates.append(explicit)
+    candidates.append(sys.executable)
+    home = Path.home()
+    for base in (home / ".conda" / "envs", Path("D:/anaconda3/envs"), Path("C:/ProgramData/anaconda3/envs")):
+        if base.is_dir():
+            for env in sorted(base.iterdir()):
+                py = env / ("python.exe" if os.name == "nt" else "bin/python")
+                if py.is_file():
+                    candidates.append(str(py))
+    seen = set()
+    for py in candidates:
+        key = str(Path(py).resolve()) if Path(py).exists() else py
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            r = subprocess.run(
+                [py, "-c", "import torch, diffusers, safetensors; assert torch.cuda.is_available()"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8,
+            )
+            if r.returncode == 0:
+                return py
+        except Exception:
+            continue
+    return None
+
+
+class ICLightSubprocess:
+    def __init__(self, python_exe: str, iclight_dir: Path):
+        self.python_exe = python_exe
+        self.iclight_dir = iclight_dir
+        self.worker_script = Path(__file__).resolve().parent / "iclight-worker.py"
+        self.lock = threading.Lock()
+        self.proc = None
+
+    def _ensure_started(self):
+        if self.proc is not None and self.proc.poll() is None:
+            return
+        print(
+            f"[gpu-sidecar] Starting IC-Light CUDA FP16 worker ({self.python_exe})...",
+            flush=True,
+        )
+        self.proc = subprocess.Popen(
+            [self.python_exe, str(self.worker_script), "--models", str(self.iclight_dir)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=None,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+        )
+        ready_line = self.proc.stdout.readline()
+        if not ready_line:
+            raise RuntimeError("IC-Light worker exited before becoming ready")
+        msg = json.loads(ready_line)
+        if not msg.get("ready"):
+            raise RuntimeError(f"IC-Light worker failed to initialize: {msg}")
+        print(f"[gpu-sidecar] IC-Light worker ready on {msg.get('device')}", flush=True)
+
+    def relight(self, payload: dict):
+        with self.lock:
+            self._ensure_started()
+            assert self.proc is not None and self.proc.stdin and self.proc.stdout
+            self.proc.stdin.write(json.dumps(payload) + "\n")
+            self.proc.stdin.flush()
+            resp_line = self.proc.stdout.readline()
+            if not resp_line:
+                self.close()
+                raise RuntimeError("IC-Light worker closed unexpectedly")
+            resp = json.loads(resp_line)
+            if not resp.get("ok"):
+                raise RuntimeError(resp.get("error", "IC-Light inference failed"))
+            return base64.b64decode(resp["rgbaBase64"])
+
+    def close(self):
+        if self.proc is not None:
+            try:
+                self.proc.terminate()
+            except Exception:
+                pass
+            self.proc = None
+
+
+class GpuModelRuntime:
+    def __init__(self, models_dir: Path, iclight_python: str = ""):
+        self.models_dir = models_dir
+        self.catalog = discover_models(models_dir)
+        self.gpu_name, self.vram_mb = query_nvidia_gpu()
+        self.lock = threading.Lock()
+        self.sessions = {}
+        self.available_providers = (
+            ort.get_available_providers() if ort is not None else []
+        )
+        self.prefer_cuda = "CUDAExecutionProvider" in self.available_providers
+        self.active_provider = (
+            "CUDAExecutionProvider" if self.prefer_cuda else "CPUExecutionProvider"
+        )
+        self.iclight_py = (
+            find_iclight_python(iclight_python) if self.catalog["iclight"] is not None else None
+        )
+        self.iclight = (
+            ICLightSubprocess(self.iclight_py, self.catalog["iclight"])
+            if self.iclight_py and self.catalog["iclight"] is not None
+            else None
+        )
+
+    def capabilities(self):
+        caps = []
+        if ort is not None and np is not None and Image is not None:
+            if self.catalog["cutout"]:
+                caps.append("cutout")
+            if self.catalog["inpaint"] is not None:
+                caps.append("inpaint")
+            if self.catalog["upscale"] is not None:
+                caps.append("upscale")
+        if self.iclight is not None:
+            caps.append("relight")
+        return caps
+
+    def summary(self):
+        return {
+            "ok": True,
+            "version": VERSION,
+            "device": (
+                f"{self.gpu_name} ({self.vram_mb // 1024}GB CUDA)"
+                if self.prefer_cuda and self.vram_mb
+                else self.gpu_name
+            ),
+            "provider": self.active_provider,
+            "vramMB": self.vram_mb,
+            "capabilities": self.capabilities(),
+            "models": {
+                "cutout": sorted(self.catalog["cutout"].keys()),
+                "inpaint": self.catalog["inpaint"].name if self.catalog["inpaint"] else None,
+                "upscale": self.catalog["upscale"].name if self.catalog["upscale"] else None,
+                "relight": "ic-light-sd15-fc" if self.iclight is not None else None,
+            },
+            "runtimeReady": ort is not None and np is not None and Image is not None,
+        }
+
+    def _get_session(self, key: str, path: Path):
+        if ort is None:
+            raise RuntimeError(f"onnxruntime unavailable: {_ORT_IMPORT_ERR}")
+        with self.lock:
+            if key in self.sessions:
+                return self.sessions[key]
+            opts = ort.SessionOptions()
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            opts.log_severity_level = 3
+            providers = (
+                [
+                    (
+                        "CUDAExecutionProvider",
+                        {
+                            "arena_extend_strategy": "kSameAsRequested",
+                            "cudnn_conv_algo_search": "HEURISTIC",
+                        },
+                    ),
+                    "CPUExecutionProvider",
+                ]
+                if self.prefer_cuda
+                else ["CPUExecutionProvider"]
+            )
+            sess = ort.InferenceSession(str(path), sess_options=opts, providers=providers)
+            used = sess.get_providers()[0] if sess.get_providers() else "CPUExecutionProvider"
+            self.active_provider = used
+            self.sessions[key] = (sess, used)
+            print(f"[gpu-sidecar] Loaded {key} ({path.name}) on {used}", flush=True)
+            return sess, used
+
+    def run_cutout(self, rgba_bytes: bytes, width: int, height: int, model: str = "ben2"):
+        cutouts = self.catalog["cutout"]
+        if model not in cutouts:
+            # Pick best available commercial model: ben2 -> birefnet -> isnet
+            for fallback in ("ben2", "birefnet", "isnet"):
+                if fallback in cutouts:
+                    model = fallback
+                    break
+            else:
+                raise RuntimeError("No cutout ONNX model found in models/")
+
+        sess, used = self._get_session(f"cutout:{model}", cutouts[model])
+        in_meta = sess.get_inputs()[0]
+        in_name = in_meta.name
+        shape = in_meta.shape
+        infer_h = int(shape[2]) if len(shape) == 4 and isinstance(shape[2], int) and shape[2] >= 128 else 1024
+        infer_w = int(shape[3]) if len(shape) == 4 and isinstance(shape[3], int) and shape[3] >= 128 else 1024
+
+        # Pick true alpha output head (first spatial 1-channel output or first output)
+        out_name = sess.get_outputs()[0].name
+        for o in sess.get_outputs():
+            if re.search(r"(alpha|mask|matte|output_image)", o.name, re.I):
+                out_name = o.name
+                break
+
+        rgba_arr = np.frombuffer(rgba_bytes, dtype=np.uint8).reshape((height, width, 4)).copy()
+        rgb_img = Image.fromarray(rgba_arr[:, :, :3], mode="RGB").resize(
+            (infer_w, infer_h), Image.Resampling.BILINEAR
+        )
+        arr = np.asarray(rgb_img, dtype=np.float32) / 255.0
+
+        if model == "isnet":
+            arr = arr - 0.5
+        else:
+            # BEN2 & BiRefNet use standard ImageNet normalization
+            mean = np.array(IMAGENET_MEAN, dtype=np.float32).reshape((1, 1, 3))
+            std = np.array(IMAGENET_STD, dtype=np.float32).reshape((1, 1, 3))
+            arr = (arr - mean) / std
+
+        inp = np.transpose(arr, (2, 0, 1))[None, ...].astype(np.float32, copy=False)
+        out = sess.run([out_name], {in_name: inp})[0]
+        matte = np.squeeze(out).astype(np.float32, copy=False)
+        if matte.ndim == 3:
+            matte = matte[0]
+
+        lo = float(np.nanmin(matte))
+        hi = float(np.nanmax(matte))
+        # Auto-sigmoid when raw logits lie outside [0, 1]
+        if lo < -0.15 or hi > 1.15:
+            matte = 1.0 / (1.0 + np.exp(-np.clip(matte, -20.0, 20.0)))
+            lo = float(np.nanmin(matte))
+            hi = float(np.nanmax(matte))
+        if hi - lo > 1e-4 and (lo > 0.02 or hi < 0.98):
+            matte = (matte - lo) / (hi - lo)
+        alpha_small = np.clip(np.rint(matte * 255.0), 0, 255).astype(np.uint8)
+        alpha_full = np.asarray(
+            Image.fromarray(alpha_small, mode="L").resize(
+                (width, height), Image.Resampling.BILINEAR
+            ),
+            dtype=np.uint8,
+        )
+        # Preserve original transparency if caller already masked regions
+        orig_a = rgba_arr[:, :, 3].astype(np.uint16)
+        rgba_arr[:, :, 3] = ((orig_a * alpha_full.astype(np.uint16) + 127) // 255).astype(np.uint8)
+        return rgba_arr.tobytes(), width, height, used
+
+    def run_inpaint(self, rgba_bytes: bytes, mask_bytes: bytes, width: int, height: int):
+        path = self.catalog["inpaint"]
+        if path is None:
+            raise RuntimeError("No inpaint ONNX model found in models/")
+        sess, used = self._get_session("inpaint", path)
+        inputs = sess.get_inputs()
+        in0 = inputs[0]
+        shape = in0.shape
+        target_h = int(shape[2]) if len(shape) == 4 and isinstance(shape[2], int) else height
+        target_w = int(shape[3]) if len(shape) == 4 and isinstance(shape[3], int) else width
+
+        rgba_arr = np.frombuffer(rgba_bytes, dtype=np.uint8).reshape((height, width, 4))
+        mask_arr = np.frombuffer(mask_bytes, dtype=np.uint8).reshape((height, width))
+
+        rgb_img = Image.fromarray(rgba_arr[:, :, :3], mode="RGB")
+        mask_img = Image.fromarray((mask_arr > 0).astype(np.uint8) * 255, mode="L")
+        if (target_w, target_h) != (width, height):
+            rgb_img = rgb_img.resize((target_w, target_h), Image.Resampling.BILINEAR)
+            mask_img = mask_img.resize((target_w, target_h), Image.Resampling.NEAREST)
+
+        rgb = np.asarray(rgb_img, dtype=np.float32)
+        hole = np.asarray(mask_img, dtype=np.uint8) > 0
+
+        if len(inputs) == 1 and len(shape) == 4 and shape[1] == 4:
+            known = (~hole).astype(np.float32)
+            ch0 = known - 0.5
+            rgb_norm = (rgb / 127.5 - 1.0) * known[:, :, None]
+            tensor = np.concatenate(
+                [ch0[None, ...], np.transpose(rgb_norm, (2, 0, 1))], axis=0
+            )[None, ...].astype(np.float32)
+            out = sess.run(None, {in0.name: tensor})[0]
+        else:
+            # Standard 2-input LaMa style
+            img_t = np.transpose(rgb / 255.0, (2, 0, 1))[None, ...].astype(np.float32)
+            msk_t = hole.astype(np.float32)[None, None, ...]
+            out = sess.run(None, {inputs[0].name: img_t, inputs[1].name: msk_t})[0]
+
+        pred = np.squeeze(out).astype(np.float32)
+        if pred.ndim == 3 and pred.shape[0] == 3:
+            pred = np.transpose(pred, (1, 2, 0))
+        lo, hi = float(np.nanmin(pred)), float(np.nanmax(pred))
+        if hi <= 1.5 and lo < -0.25:
+            pred = pred * 127.5 + 127.5
+        elif hi <= 1.5 and lo >= -0.25:
+            pred = pred * 255.0
+        pred_u8 = np.clip(np.rint(pred), 0, 255).astype(np.uint8)
+        if (target_w, target_h) != (width, height):
+            pred_u8 = np.asarray(
+                Image.fromarray(pred_u8, mode="RGB").resize(
+                    (width, height), Image.Resampling.BILINEAR
+                ),
+                dtype=np.uint8,
+            )
+        out_rgba = np.empty((height, width, 4), dtype=np.uint8)
+        out_rgba[:, :, :3] = pred_u8
+        out_rgba[:, :, 3] = 255
+        return out_rgba.tobytes(), width, height, used
+
+    def run_upscale(self, rgba_bytes: bytes, width: int, height: int, target_scale: int = 2):
+        path = self.catalog["upscale"]
+        if path is None:
+            raise RuntimeError("No upscale ONNX model found in models/")
+        sess, used = self._get_session("upscale", path)
+        in_name = sess.get_inputs()[0].name
+        out_name = sess.get_outputs()[0].name
+
+        rgba_arr = np.frombuffer(rgba_bytes, dtype=np.uint8).reshape((height, width, 4))
+        rgb = rgba_arr[:, :, :3].astype(np.float32) / 255.0
+        alpha = rgba_arr[:, :, 3]
+
+        # Pad to multiple of 4 for clean convolutions
+        pw = ((width + 3) // 4) * 4
+        ph = ((height + 3) // 4) * 4
+        if pw != width or ph != height:
+            rgb = np.pad(rgb, ((0, ph - height), (0, pw - width), (0, 0)), mode="edge")
+
+        inp = np.transpose(rgb, (2, 0, 1))[None, ...].astype(np.float32)
+        out = sess.run([out_name], {in_name: inp})[0]
+        pred = np.squeeze(out).astype(np.float32)
+        if pred.ndim == 3 and pred.shape[0] == 3:
+            pred = np.transpose(pred, (1, 2, 0))
+
+        model_scale = max(1, int(round(pred.shape[0] / ph)))
+        crop_h = height * model_scale
+        crop_w = width * model_scale
+        pred = pred[:crop_h, :crop_w, :]
+        pred = np.clip(pred, 0.0, 1.0)
+
+        out_w = width * target_scale
+        out_h = height * target_scale
+
+        # Exact 2x2 area box filter super-sampling when 4x model targets 2x output
+        if model_scale == 4 and target_scale == 2:
+            pred = pred.reshape(out_h, 2, out_w, 2, 3).mean(axis=(1, 3))
+            rgb_out = np.clip(np.rint(pred * 255.0), 0, 255).astype(np.uint8)
+        elif model_scale == target_scale:
+            rgb_out = np.clip(np.rint(pred * 255.0), 0, 255).astype(np.uint8)
+        else:
+            raw_u8 = np.clip(np.rint(pred * 255.0), 0, 255).astype(np.uint8)
+            rgb_out = np.asarray(
+                Image.fromarray(raw_u8, mode="RGB").resize(
+                    (out_w, out_h), Image.Resampling.LANCZOS
+                ),
+                dtype=np.uint8,
+            )
+
+        alpha_out = np.asarray(
+            Image.fromarray(alpha, mode="L").resize(
+                (out_w, out_h), Image.Resampling.BILINEAR
+            ),
+            dtype=np.uint8,
+        )
+        out_rgba = np.empty((out_h, out_w, 4), dtype=np.uint8)
+        out_rgba[:, :, :3] = rgb_out
+        out_rgba[:, :, 3] = alpha_out
+        return out_rgba.tobytes(), out_w, out_h, used
+
+
+def make_handler(token: str, runtime: GpuModelRuntime):
     class SidecarHandler(BaseHTTPRequestHandler):
         def _cors(self):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
             self.send_header(
-                "Access-Control-Expose-Headers", "x-image-width, x-image-height"
+                "Access-Control-Expose-Headers",
+                "x-image-width, x-image-height, x-provider, x-elapsed-ms",
             )
 
         def _authorized(self):
             if not token:
                 return True
             return self.headers.get("Authorization") == f"Bearer {token}"
+
+        def _send_json(self, code: int, obj: dict):
+            payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self._cors()
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
 
         def do_OPTIONS(self):
             self.send_response(204)
@@ -55,87 +527,96 @@ def make_handler(token: str, device: str):
 
         def do_GET(self):
             if self.path.split("?")[0] != "/health":
-                self.send_response(404)
-                self._cors()
-                self.end_headers()
+                self._send_json(404, {"error": "not found"})
                 return
             if not self._authorized():
-                self.send_response(401)
-                self._cors()
-                self.end_headers()
+                self._send_json(401, {"error": "unauthorized"})
                 return
-            payload = json.dumps(
-                {
-                    "ok": True,
-                    "version": VERSION,
-                    "device": device,
-                    "capabilities": ["relight", "inpaint", "upscale"],
-                }
-            ).encode("utf-8")
-            self.send_response(200)
-            self._cors()
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
+            self._send_json(200, runtime.summary())
 
         def do_POST(self):
             if not self._authorized():
-                self.send_response(401)
-                self._cors()
-                self.end_headers()
+                self._send_json(401, {"error": "unauthorized"})
                 return
             task = self.path.split("?")[0].removeprefix("/v1/")
-            if task not in ("relight", "inpaint", "upscale"):
-                self.send_response(404)
-                self._cors()
-                self.end_headers()
+            if task not in ("cutout", "inpaint", "upscale", "relight"):
+                self._send_json(404, {"error": f"unknown task: {task}"})
                 return
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length)
-            data = json.loads(raw.decode("utf-8"))
-            width = int(data.get("width", 0))
-            height = int(data.get("height", 0))
-            rgba_b64 = data.get("rgbaBase64", "")
-            rgba = base64.b64decode(rgba_b64) if rgba_b64 else b""
-            if width <= 0 or height <= 0 or len(rgba) != width * height * 4:
-                self.send_response(400)
-                self._cors()
-                self.end_headers()
-                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                data = json.loads(raw.decode("utf-8"))
+                width = int(data.get("width", 0))
+                height = int(data.get("height", 0))
+                rgba = base64.b64decode(data.get("rgbaBase64", ""))
+                if width <= 0 or height <= 0 or len(rgba) != width * height * 4:
+                    self._send_json(400, {"error": "invalid image dimensions or buffer"})
+                    return
 
-            # Extension point: replace passthrough with IC-Light / FLUX-Fill / Real-ESRGAN pipeline
-            out = rgba
-            self.send_response(200)
-            self._cors()
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("x-image-width", str(width))
-            self.send_header("x-image-height", str(height))
-            self.send_header("Content-Length", str(len(out)))
-            self.end_headers()
-            self.wfile.write(out)
+                t0 = time.perf_counter()
+                if task == "cutout":
+                    model = str(data.get("model", "ben2")).lower()
+                    out, ow, oh, prov = runtime.run_cutout(rgba, width, height, model)
+                elif task == "inpaint":
+                    mask = base64.b64decode(data.get("maskBase64", ""))
+                    if len(mask) != width * height:
+                        self._send_json(400, {"error": "invalid mask buffer"})
+                        return
+                    out, ow, oh, prov = runtime.run_inpaint(rgba, mask, width, height)
+                elif task == "upscale":
+                    scale = int(data.get("targetScale", 2))
+                    out, ow, oh, prov = runtime.run_upscale(rgba, width, height, scale)
+                else:
+                    if runtime.iclight is None:
+                        self._send_json(503, {"error": "IC-Light model or CUDA PyTorch runtime unavailable"})
+                        return
+                    out = runtime.iclight.relight(data)
+                    ow, oh, prov = width, height, "PyTorch-CUDA-ICLight"
+
+                elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                self.send_response(200)
+                self._cors()
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("x-image-width", str(ow))
+                self.send_header("x-image-height", str(oh))
+                self.send_header("x-provider", prov)
+                self.send_header("x-elapsed-ms", str(elapsed_ms))
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
 
         def log_message(self, fmt, *args):
-            print(f"[gpu-sidecar] {self.address_string()} - {fmt % args}")
+            print(f"[gpu-sidecar] {self.address_string()} - {fmt % args}", flush=True)
 
     return SidecarHandler
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Pic Local GPU Sidecar Server")
+    parser = argparse.ArgumentParser(description="Pic Local RTX 3090 GPU Sidecar Server")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=7865)
     parser.add_argument("--token", default="")
+    parser.add_argument("--models", default="models")
+    parser.add_argument("--ic-light-python", default="")
     args = parser.parse_args()
-    device = detect_device()
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(args.token, device))
+
+    models_dir = Path(args.models).resolve()
+    runtime = GpuModelRuntime(models_dir, iclight_python=args.ic_light_python)
+    info = runtime.summary()
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(args.token, runtime))
     print(
-        f"[gpu-sidecar] Listening on http://{args.host}:{args.port} (device={device})",
+        f"[gpu-sidecar] Listening on http://{args.host}:{args.port} "
+        f"device={info['device']} provider={info['provider']} "
+        f"caps={info['capabilities']} models={info['models']}",
         flush=True,
     )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
+        if runtime.iclight is not None:
+            runtime.iclight.close()
         server.server_close()
 
 
