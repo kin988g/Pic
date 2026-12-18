@@ -161,6 +161,7 @@ export async function probeBridgeHealth(
       provider: String(body?.provider || ""),
       vramMB: Number(body?.vramMB || 0),
       models: body?.models && typeof body.models === "object" ? body.models : {},
+      engines: body?.engines && typeof body.engines === "object" ? body.engines : {},
       capabilities,
       latencyMs,
     };
@@ -212,7 +213,10 @@ export async function invokeBridgeTask(
     const width = Number(res.headers?.get?.("x-image-width") || payload?.width || 0);
     const height = Number(res.headers?.get?.("x-image-height") || payload?.height || 0);
     const provider = res.headers?.get?.("x-provider") || "";
-    const elapsedMs = Number(res.headers?.get?.("x-elapsed-ms") || 0);
+    const model = res.headers?.get?.("x-model") || "";
+    const elapsedMs = Number(
+      res.headers?.get?.("x-time-ms") || res.headers?.get?.("x-elapsed-ms") || 0,
+    );
     const buf = await res.arrayBuffer();
     if (!(width > 0 && height > 0) || buf.byteLength !== width * height * 4) {
       return null;
@@ -222,6 +226,7 @@ export async function invokeBridgeTask(
       width,
       height,
       provider,
+      model,
       elapsedMs,
     };
   } catch {

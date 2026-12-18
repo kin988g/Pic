@@ -2,10 +2,17 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   inpaintDiffusion,
+  inpaintRegions,
   computeInpaintROI,
   groupBoxesIntoROIs,
   featherBlendPatch,
+  resolveInpaintROIProfile,
+  getLastInpaintDevice,
 } from "./inpaint.js";
+import {
+  refreshBridgeStatus,
+  setBridgeConfig,
+} from "./ai-bridge.js";
 import { modelManager } from "./onnx-pool.js";
 import {
   cropRgba,
@@ -397,4 +404,328 @@ test("inpaint-codec detects LaMa/MI-GAN specs, pads dynamic ROIs to multiple of 
   };
   const decoded = decodeInpaintTensor(t, 2, 1);
   assert.deepEqual([...decoded], [0, 128, 255, 255, 255, 128, 0, 255]);
+});
+
+test("resolveInpaintROIProfile selects 1024px/0.75/384 for CUDA Big-LaMa vs 512px for MI-GAN and offline fallback", async () => {
+  try {
+    // 1) Bridge reports Big-LaMa
+    setBridgeConfig({ enabled: true, endpoint: "http://127.0.0.1:7866" });
+    await refreshBridgeStatus(async () => ({
+      ok: true,
+      json: async () => ({
+        version: "2.0.0",
+        device: "NVIDIA GeForce RTX 3090 (24GB CUDA)",
+        provider: "CUDAExecutionProvider",
+        capabilities: ["inpaint"],
+        models: { inpaint: "big-lama" },
+        engines: { inpaint: ["big-lama", "migan"] },
+      }),
+    }));
+    const lamaProfile = resolveInpaintROIProfile();
+    assert.equal(lamaProfile.isBigLama, true);
+    assert.equal(lamaProfile.targetSize, 1024);
+    assert.equal(lamaProfile.padRatio, 0.75);
+    assert.equal(lamaProfile.minBoxSize, 384);
+
+    // Small box gets expanded to 384x384 minimum FFC context window without squashing
+    const smallRoi = computeInpaintROI(
+      [{ x: 480, y: 480, w: 64, h: 40 }],
+      1024,
+      1024,
+      lamaProfile.padRatio,
+      lamaProfile.targetSize,
+      lamaProfile.minBoxSize,
+    );
+    assert.equal(smallRoi.w, 384);
+    assert.equal(smallRoi.h, 384);
+    assert.equal(smallRoi.scale, 1);
+    assert.equal(smallRoi.inferWidth, 384);
+    assert.equal(smallRoi.inferHeight, 384);
+
+    // Large 400x200 box on 1024x1024 keeps full native 1000x500 (<= 1024) instead of squashing to 512!
+    const largeLamaRoi = computeInpaintROI(
+      [{ x: 312, y: 412, w: 400, h: 200 }],
+      1024,
+      1024,
+      lamaProfile.padRatio,
+      lamaProfile.targetSize,
+      lamaProfile.minBoxSize,
+    );
+    assert.equal(largeLamaRoi.scale, 1);
+    assert.ok(largeLamaRoi.inferWidth > 512, `expected full-res inferWidth > 512, got ${largeLamaRoi.inferWidth}`);
+
+    // Explicit engine="migan" forces 512px profile even when Big-LaMa is available
+    const forcedMiganProfile = resolveInpaintROIProfile({ engine: "migan" });
+    assert.equal(forcedMiganProfile.isBigLama, false);
+    assert.equal(forcedMiganProfile.targetSize, 512);
+    assert.equal(forcedMiganProfile.minBoxSize, 0);
+
+    // 2) Bridge reports MI-GAN only
+    await refreshBridgeStatus(async () => ({
+      ok: true,
+      json: async () => ({
+        version: "2.0.0",
+        device: "NVIDIA GeForce RTX 3090 (24GB CUDA)",
+        provider: "CUDAExecutionProvider",
+        capabilities: ["inpaint"],
+        models: { inpaint: "migan" },
+        engines: { inpaint: ["migan"] },
+      }),
+    }));
+    const miganProfile = resolveInpaintROIProfile();
+    assert.equal(miganProfile.isBigLama, false);
+    assert.equal(miganProfile.targetSize, 512);
+    assert.equal(miganProfile.padRatio, 0.65);
+    assert.equal(miganProfile.minBoxSize, 0);
+
+    const largeMiganRoi = computeInpaintROI(
+      [{ x: 312, y: 412, w: 400, h: 200 }],
+      1024,
+      1024,
+      miganProfile.padRatio,
+      miganProfile.targetSize,
+      miganProfile.minBoxSize,
+    );
+    assert.equal(Math.max(largeMiganRoi.inferWidth, largeMiganRoi.inferHeight), 512);
+    assert.ok(largeMiganRoi.scale < 1);
+
+    // 3) Bridge offline -> browser fallback keeps 512px
+    setBridgeConfig({ enabled: false });
+    const offlineProfile = resolveInpaintROIProfile();
+    assert.equal(offlineProfile.isBigLama, false);
+    assert.equal(offlineProfile.targetSize, 512);
+    assert.equal(offlineProfile.minBoxSize, 0);
+  } finally {
+    setBridgeConfig({ enabled: false });
+  }
+});
+
+function createMockCanvas(width, height, initRgba = null) {
+  const data = initRgba ? new Uint8ClampedArray(initRgba) : new Uint8ClampedArray(width * height * 4);
+  const canvas = {
+    width,
+    height,
+    _data: data,
+    getContext() {
+      return {
+        imageSmoothingEnabled: true,
+        imageSmoothingQuality: "high",
+        drawImage(src, ...args) {
+          if (args.length === 4) {
+            const [, , dw, dh] = args;
+            if (src._data && dw === canvas.width && dh === canvas.height && src.width === dw && src.height === dh) {
+              canvas._data.set(src._data);
+            }
+            return;
+          }
+          if (args.length === 8) {
+            const [sx, sy, sw, sh, dx, dy, dw, dh] = args;
+            for (let y = 0; y < dh; y++) {
+              const srcY = Math.min(src.height - 1, Math.floor(sy + (y + 0.5) * (sh / dh)));
+              for (let x = 0; x < dw; x++) {
+                const srcX = Math.min(src.width - 1, Math.floor(sx + (x + 0.5) * (sw / dw)));
+                const so = (srcY * src.width + srcX) * 4;
+                const doff = ((dy + y) * canvas.width + (dx + x)) * 4;
+                canvas._data[doff] = src._data[so];
+                canvas._data[doff + 1] = src._data[so + 1];
+                canvas._data[doff + 2] = src._data[so + 2];
+                canvas._data[doff + 3] = src._data[so + 3];
+              }
+            }
+          }
+        },
+        getImageData(x, y, w, h) {
+          const out = new Uint8ClampedArray(w * h * 4);
+          for (let row = 0; row < h; row++) {
+            const srcStart = ((y + row) * canvas.width + x) * 4;
+            out.set(canvas._data.subarray(srcStart, srcStart + w * 4), row * w * 4);
+          }
+          return { data: out, width: w, height: h };
+        },
+        createImageData(w, h) {
+          return { data: new Uint8ClampedArray(w * h * 4), width: w, height: h };
+        },
+        putImageData(imgData, dx, dy) {
+          const { data: src, width: w, height: h } = imgData;
+          for (let row = 0; row < h; row++) {
+            const dstStart = ((dy + row) * canvas.width + dx) * 4;
+            canvas._data.set(src.subarray(row * w * 4, (row + 1) * w * 4), dstStart);
+          }
+        },
+      };
+    },
+  };
+  return canvas;
+}
+
+test("inpaintRegions routes Big-LaMa at native >512px ROI, MI-GAN at 512px, and falls back to Telea diffusion on error", async () => {
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const prevImageData = globalThis.ImageData;
+  globalThis.document = {
+    createElement(tag) {
+      assert.equal(tag, "canvas");
+      const c = createMockCanvas(1, 1);
+      return new Proxy(c, {
+        set(target, prop, value) {
+          target[prop] = value;
+          if (prop === "width" || prop === "height") {
+            const nw = Math.max(0, target.width || 0);
+            const nh = Math.max(0, target.height || 0);
+            target._data = new Uint8ClampedArray(nw * nh * 4);
+          }
+          return true;
+        },
+      });
+    },
+  };
+  globalThis.ImageData = undefined;
+
+  try {
+    const W = 768;
+    const H = 768;
+    const clean = new Uint8ClampedArray(W * H * 4);
+    for (let i = 0; i < W * H; i++) {
+      clean[i * 4] = 90;
+      clean[i * 4 + 1] = 130;
+      clean[i * 4 + 2] = 170;
+      clean[i * 4 + 3] = 255;
+    }
+    const corrupted = clean.slice();
+    // Large 280x160 hole in the center
+    const hole = { x: 244, y: 304, w: 280, h: 160 };
+    for (let y = hole.y; y < hole.y + hole.h; y++) {
+      for (let x = hole.x; x < hole.x + hole.w; x++) {
+        const o = (y * W + x) * 4;
+        corrupted[o] = 250;
+        corrupted[o + 1] = 20;
+        corrupted[o + 2] = 20;
+      }
+    }
+    const srcCanvas = createMockCanvas(W, H, corrupted);
+
+    // A) Big-LaMa bridge active -> full-res ROI (>512px) sent to /v1/inpaint
+    const sentSizes = [];
+    setBridgeConfig({ enabled: true, endpoint: "http://127.0.0.1:7866" });
+    await refreshBridgeStatus(async () => ({
+      ok: true,
+      json: async () => ({
+        version: "2.0.0",
+        device: "NVIDIA GeForce RTX 3090 (24GB CUDA)",
+        provider: "CUDAExecutionProvider",
+        capabilities: ["inpaint"],
+        models: { inpaint: "big-lama" },
+        engines: { inpaint: ["big-lama", "migan"] },
+      }),
+    }));
+
+    globalThis.fetch = async (url, init) => {
+      assert.equal(url, "http://127.0.0.1:7866/v1/inpaint");
+      const body = JSON.parse(init.body);
+      sentSizes.push({ w: body.width, h: body.height, maxSide: body.maxSide });
+      const buf = new Uint8ClampedArray(body.width * body.height * 4);
+      for (let i = 0; i < body.width * body.height; i++) {
+        buf[i * 4] = 90;
+        buf[i * 4 + 1] = 130;
+        buf[i * 4 + 2] = 170;
+        buf[i * 4 + 3] = 255;
+      }
+      return {
+        ok: true,
+        headers: new Headers({
+          "x-image-width": String(body.width),
+          "x-image-height": String(body.height),
+          "x-provider": "PyTorch-CUDA-BigLaMa",
+          "x-model": "big-lama",
+          "x-time-ms": "95",
+        }),
+        arrayBuffer: async () => buf.buffer,
+      };
+    };
+
+    const lamaOut = await inpaintRegions(srcCanvas, [hole], { normalized: false });
+    assert.equal(sentSizes.length, 1);
+    assert.ok(sentSizes[0].w > 512, `Big-LaMa should receive >512px ROI, got ${sentSizes[0].w}x${sentSizes[0].h}`);
+    assert.equal(sentSizes[0].maxSide, 1024);
+    assert.equal(getLastInpaintDevice(), "CUDA Big-LaMa");
+    // Inside hole repaired cleanly & outside pixel strictly untouched
+    assert.equal(lamaOut._data[(380 * W + 380) * 4], 90);
+    assert.equal(lamaOut._data[(10 * W + 10) * 4], 90);
+
+    // B) MI-GAN bridge active -> ROI capped at 512px and device tagged "CUDA MI-GAN"
+    sentSizes.length = 0;
+    await refreshBridgeStatus(async () => ({
+      ok: true,
+      json: async () => ({
+        version: "2.0.0",
+        device: "NVIDIA GeForce RTX 3090 (24GB CUDA)",
+        provider: "CUDAExecutionProvider",
+        capabilities: ["inpaint"],
+        models: { inpaint: "migan" },
+        engines: { inpaint: ["migan"] },
+      }),
+    }));
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      sentSizes.push({ w: body.width, h: body.height, maxSide: body.maxSide });
+      const buf = new Uint8ClampedArray(body.width * body.height * 4);
+      for (let i = 0; i < body.width * body.height; i++) {
+        buf[i * 4] = 90;
+        buf[i * 4 + 1] = 130;
+        buf[i * 4 + 2] = 170;
+        buf[i * 4 + 3] = 255;
+      }
+      return {
+        ok: true,
+        headers: new Headers({
+          "x-image-width": String(body.width),
+          "x-image-height": String(body.height),
+          "x-provider": "CUDAExecutionProvider",
+          "x-model": "migan",
+          "x-time-ms": "42",
+        }),
+        arrayBuffer: async () => buf.buffer,
+      };
+    };
+    await inpaintRegions(srcCanvas, [hole], { normalized: false });
+    assert.equal(sentSizes.length, 1);
+    assert.ok(Math.max(sentSizes[0].w, sentSizes[0].h) <= 512);
+    assert.equal(sentSizes[0].maxSide, 512);
+    assert.equal(getLastInpaintDevice(), "CUDA MI-GAN");
+
+    // C) Bridge throws network error -> falls back cleanly to Telea/pyramid diffusion
+    globalThis.fetch = async () => {
+      throw new Error("ECONNREFUSED");
+    };
+    const fallbackOut = await inpaintRegions(
+      createMockCanvas(128, 128, (() => {
+        const d = new Uint8ClampedArray(128 * 128 * 4);
+        for (let i = 0; i < 128 * 128; i++) {
+          d[i * 4] = 120;
+          d[i * 4 + 1] = 140;
+          d[i * 4 + 2] = 160;
+          d[i * 4 + 3] = 255;
+        }
+        for (let y = 50; y < 78; y++) {
+          for (let x = 50; x < 78; x++) {
+            const o = (y * 128 + x) * 4;
+            d[o] = 255;
+            d[o + 1] = 0;
+            d[o + 2] = 0;
+          }
+        }
+        return d;
+      })()),
+      [{ x: 50, y: 50, w: 28, h: 28 }],
+      { normalized: false, featherPx: 0 },
+    );
+    assert.equal(getLastInpaintDevice(), "CPU Diffusion");
+    assert.ok(Math.abs(fallbackOut._data[(64 * 128 + 64) * 4] - 120) <= 3);
+    assert.equal(fallbackOut._data[(10 * 128 + 10) * 4], 120);
+  } finally {
+    setBridgeConfig({ enabled: false });
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+    globalThis.ImageData = prevImageData;
+  }
 });

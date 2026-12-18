@@ -1,6 +1,7 @@
 import { modelManager } from "./onnx-pool.js";
 import {
   bytesToBase64,
+  getBridgeStatus,
   hasBridgeCapability,
   invokeBridgeTask,
 } from "./ai-bridge.js";
@@ -51,6 +52,7 @@ export function computeInpaintROI(
   height,
   padRatio = 0.65,
   targetSize = 512,
+  minBoxSize = 0,
 ) {
   const imgW = Math.max(0, Math.floor(Number(width) || 0));
   const imgH = Math.max(0, Math.floor(Number(height) || 0));
@@ -79,10 +81,29 @@ export function computeInpaintROI(
   const padX = safePad > 0 ? Math.max(16, Math.round(unionW * safePad)) : 0;
   const padY = safePad > 0 ? Math.max(16, Math.round(unionH * safePad)) : 0;
 
-  const rx0 = Math.max(0, Math.floor(minX - padX));
-  const ry0 = Math.max(0, Math.floor(minY - padY));
-  const rx1 = Math.min(imgW, Math.ceil(maxX + padX));
-  const ry1 = Math.min(imgH, Math.ceil(maxY + padY));
+  let rx0 = Math.max(0, Math.floor(minX - padX));
+  let ry0 = Math.max(0, Math.floor(minY - padY));
+  let rx1 = Math.min(imgW, Math.ceil(maxX + padX));
+  let ry1 = Math.min(imgH, Math.ceil(maxY + padY));
+
+  const safeMinBox = Number.isFinite(minBoxSize)
+    ? Math.max(0, Math.floor(minBoxSize))
+    : 0;
+  if (safeMinBox > 0) {
+    const minW = Math.min(imgW, safeMinBox);
+    const minH = Math.min(imgH, safeMinBox);
+    if (rx1 - rx0 < minW) {
+      const cx = (rx0 + rx1) * 0.5;
+      rx0 = Math.max(0, Math.min(imgW - minW, Math.round(cx - minW * 0.5)));
+      rx1 = rx0 + minW;
+    }
+    if (ry1 - ry0 < minH) {
+      const cy = (ry0 + ry1) * 0.5;
+      ry0 = Math.max(0, Math.min(imgH - minH, Math.round(cy - minH * 0.5)));
+      ry1 = ry0 + minH;
+    }
+  }
+
   const rw = rx1 - rx0;
   const rh = ry1 - ry0;
 
@@ -127,6 +148,7 @@ export function groupBoxesIntoROIs(
   height,
   padRatio = 0.65,
   targetSize = 512,
+  minBoxSize = 0,
 ) {
   if (!Array.isArray(boxes) || !boxes.length) return [];
   const valid = [];
@@ -138,7 +160,7 @@ export function groupBoxesIntoROIs(
 
   const groups = valid.map((b) => ({
     boxes: [b],
-    roi: computeInpaintROI([b], width, height, padRatio, targetSize),
+    roi: computeInpaintROI([b], width, height, padRatio, targetSize, minBoxSize),
   }));
 
   let merged = true;
@@ -154,6 +176,7 @@ export function groupBoxesIntoROIs(
             height,
             padRatio,
             targetSize,
+            minBoxSize,
           );
           groups.splice(j, 1);
           merged = true;
@@ -907,8 +930,59 @@ export function getInpaintModelVersion() {
   return modelVersion;
 }
 
+export function getLastInpaintDevice() {
+  return lastDevice;
+}
+
 export function hasInpaintModel() {
   return !!cachedWeights;
+}
+
+/**
+ * Pure helper: Resolve ROI extraction parameters based on active GPU sidecar model.
+ * - CUDA Big-LaMa: targetSize=1024, padRatio=0.75, minBoxSize=384 for full-res FFC context.
+ * - CUDA MI-GAN or browser fallback: targetSize=512, padRatio=0.65, minBoxSize=0.
+ */
+export function resolveInpaintROIProfile(options = {}, bridgeStatusOverride = undefined) {
+  const forceDiffusion = options?.forceDiffusion === true;
+  const requestedEngine = String(options?.engine || "auto").toLowerCase();
+  const status =
+    bridgeStatusOverride !== undefined
+      ? bridgeStatusOverride
+      : !forceDiffusion && hasBridgeCapability("inpaint")
+        ? getBridgeStatus()
+        : null;
+  const bridgeModel = String(status?.models?.inpaint || "").toLowerCase();
+  const bridgeHasLama =
+    !forceDiffusion &&
+    !!status?.ok &&
+    status.capabilities?.includes("inpaint") &&
+    bridgeModel.includes("lama") &&
+    requestedEngine !== "migan";
+
+  const targetSize = Number.isFinite(options?.targetSize)
+    ? options.targetSize
+    : bridgeHasLama
+      ? 1024
+      : 512;
+  const padRatio = Number.isFinite(options?.padRatio)
+    ? options.padRatio
+    : bridgeHasLama
+      ? 0.75
+      : 0.65;
+  const minBoxSize = Number.isFinite(options?.minBoxSize)
+    ? options.minBoxSize
+    : bridgeHasLama
+      ? 384
+      : 0;
+
+  return {
+    isBigLama: bridgeHasLama,
+    targetSize,
+    padRatio,
+    minBoxSize,
+    bridgeModel: bridgeModel || null,
+  };
 }
 
 export async function getInpaintModelInfo() {
@@ -1146,12 +1220,14 @@ export async function inpaintRegions(sourceCanvas, regions, options = {}) {
   const {
     normalized = true,
     crop = null,
-    padRatio = 0.65,
-    targetSize = 512,
     featherPx = 4,
     iterations = 6,
     forceDiffusion = false,
+    engine = "auto",
   } = options;
+
+  const profile = resolveInpaintROIProfile(options);
+  const { targetSize, padRatio, minBoxSize, isBigLama } = profile;
 
   const pixelBoxes = regionsToPixelBoxes(regions, width, height, normalized);
   if (!pixelBoxes.length) return sourceCanvas;
@@ -1163,6 +1239,7 @@ export async function inpaintRegions(sourceCanvas, regions, options = {}) {
     height,
     padRatio,
     targetSize,
+    minBoxSize,
   );
   if (!groups.length) return sourceCanvas;
 
@@ -1205,14 +1282,25 @@ export async function inpaintRegions(sourceCanvas, regions, options = {}) {
 
     let repairedSmall = null;
     if (!forceDiffusion && hasBridgeCapability("inpaint")) {
-      const bridge = await invokeBridgeTask("inpaint", {
+      const bridgePayload = {
         width: workW,
         height: workH,
         rgbaBase64: bytesToBase64(workRgba),
         maskBase64: bytesToBase64(workMask),
-      });
+        maxSide: targetSize,
+        feather: featherPx,
+      };
+      if (engine && engine !== "auto") {
+        bridgePayload.engine = engine;
+      }
+      const bridge = await invokeBridgeTask("inpaint", bridgePayload);
       if (bridge && bridge.rgba.length === workW * workH * 4) {
         repairedSmall = bridge.rgba;
+        const usedLama =
+          /lama/i.test(String(bridge.model || "")) ||
+          /lama/i.test(String(bridge.provider || "")) ||
+          (!bridge.model && isBigLama);
+        lastDevice = usedLama ? "CUDA Big-LaMa" : "CUDA MI-GAN";
       }
     }
     if (!repairedSmall && useOnnx && cachedWeights?.blob) {
@@ -1251,6 +1339,7 @@ export async function inpaintRegions(sourceCanvas, regions, options = {}) {
         workH,
         iterations,
       );
+      lastDevice = "CPU Diffusion";
     }
 
     let repairedFull = repairedSmall;
