@@ -4,8 +4,8 @@ const BG_SAMPLE_MAX_ALPHA = 24;
 const BG_FALLBACK_MAX_ALPHA = 80;
 const MIN_UNMIX_ALPHA = 0.18;
 const MIN_FG_BG_DIST = 24;
-const FG_PROP_PASSES = 5;
-const BG_PROP_PASSES = 4;
+const FG_PROP_PASSES = 8;
+const BG_PROP_PASSES = 6;
 
 const clamp = (v, min = 0, max = 1) => Math.max(min, Math.min(max, v));
 
@@ -42,22 +42,85 @@ const RING_1 = [
 ];
 
 // Multi-pass outward color propagation across semi-transparent pixels so wide
-// 3-5px soft cutout fringes always receive an accurate nearest foreground color.
+// 3-8px soft cutout fringes always receive an accurate nearest foreground color.
+// Seeds from strictly interior opaque pixels first so 1px neural-matte dilation
+// onto white backdrops cannot contaminate propagated dark-metal foreground color.
 function buildPropagatedForeground(src, width, height) {
   const n = width * height;
   const fgRgb = new Float32Array(n * 3);
   const hasFg = new Uint8Array(n);
+  const boundaryOpaque = [];
   const pending = [];
 
-  for (let i = 0; i < n; i++) {
-    const a = src[i * 4 + 3];
-    if (a >= OPAQUE_ALPHA) {
-      hasFg[i] = 1;
-      fgRgb[i * 3] = src[i * 4];
-      fgRgb[i * 3 + 1] = src[i * 4 + 1];
-      fgRgb[i * 3 + 2] = src[i * 4 + 2];
-    } else if (a > 0) {
-      pending.push(i);
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const i = row + x;
+      const a = src[i * 4 + 3];
+      if (a >= OPAQUE_ALPHA) {
+        const isInterior =
+          (x === 0 || src[(i - 1) * 4 + 3] >= OPAQUE_ALPHA) &&
+          (x === width - 1 || src[(i + 1) * 4 + 3] >= OPAQUE_ALPHA) &&
+          (y === 0 || src[(i - width) * 4 + 3] >= OPAQUE_ALPHA) &&
+          (y === height - 1 || src[(i + width) * 4 + 3] >= OPAQUE_ALPHA);
+        if (isInterior) {
+          hasFg[i] = 1;
+          fgRgb[i * 3] = src[i * 4];
+          fgRgb[i * 3 + 1] = src[i * 4 + 1];
+          fgRgb[i * 3 + 2] = src[i * 4 + 2];
+        } else {
+          boundaryOpaque.push(i);
+        }
+      } else if (a > 0) {
+        pending.push(i);
+      }
+    }
+  }
+
+  // Pull clean interior color 1px out to boundary opaque pixels; fall back to own
+  // RGB for thin 1-2px features that have no strictly interior opaque neighbor.
+  if (boundaryOpaque.length) {
+    const filled = [];
+    const fallback = [];
+    for (let k = 0; k < boundaryOpaque.length; k++) {
+      const idx = boundaryOpaque[k];
+      const x = idx % width;
+      const y = (idx - x) / width;
+      let sumR = 0;
+      let sumG = 0;
+      let sumB = 0;
+      let wSum = 0;
+      for (let m = 0; m < 8; m++) {
+        const nx = x + RING_1[m][0];
+        const ny = y + RING_1[m][1];
+        if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+        const nIdx = ny * width + nx;
+        if (!hasFg[nIdx]) continue;
+        const w = RING_1[m][2];
+        sumR += fgRgb[nIdx * 3] * w;
+        sumG += fgRgb[nIdx * 3 + 1] * w;
+        sumB += fgRgb[nIdx * 3 + 2] * w;
+        wSum += w;
+      }
+      if (wSum > 0) {
+        filled.push(idx, sumR / wSum, sumG / wSum, sumB / wSum);
+      } else {
+        fallback.push(idx);
+      }
+    }
+    for (let k = 0; k < filled.length; k += 4) {
+      const idx = filled[k];
+      hasFg[idx] = 1;
+      fgRgb[idx * 3] = filled[k + 1];
+      fgRgb[idx * 3 + 1] = filled[k + 2];
+      fgRgb[idx * 3 + 2] = filled[k + 3];
+    }
+    for (let k = 0; k < fallback.length; k++) {
+      const idx = fallback[k];
+      hasFg[idx] = 1;
+      fgRgb[idx * 3] = src[idx * 4];
+      fgRgb[idx * 3 + 1] = src[idx * 4 + 1];
+      fgRgb[idx * 3 + 2] = src[idx * 4 + 2];
     }
   }
 
@@ -339,17 +402,30 @@ export function unmixForeground(rgba, width, height, strength) {
         }
       }
 
-      if (fg || bg) {
+      if (!fg && a < 64) {
+        // Isolated semi-transparent matte dust (>8px from any opaque foreground)
+        const effS = Math.pow(s, 0.8);
+        rgba[idx + 3] =
+          effS >= 0.3
+            ? 0
+            : Math.round(a * (1 - effS * 0.68 * (1 - a / 64)));
+      } else if (fg || bg) {
         const target = unmixPixel(obs, a / 255, fg, bg);
-        const blend = Math.min(1, s * (0.95 + 0.35 * (1 - a / OPAQUE_ALPHA)));
+        // Perceptually calibrated edge-confidence response so mid/low-alpha
+        // white-backdrop fringes clear cleanly on dark backdrops without halos.
+        const effS = Math.pow(s, 0.8);
+        const edgeBoost = 1 - a / OPAQUE_ALPHA;
+        const blend = Math.min(1, effS * (1.04 + 0.36 * edgeBoost));
         rgba[idx] = Math.round(obs[0] + (target[0] - obs[0]) * blend);
         rgba[idx + 1] = Math.round(obs[1] + (target[1] - obs[1]) * blend);
         rgba[idx + 2] = Math.round(obs[2] + (target[2] - obs[2]) * blend);
         if (a < LOW_ALPHA) {
-          rgba[idx + 3] = Math.round(a * (1 - s * 0.55 * (1 - a / LOW_ALPHA)));
+          const hazeFloor = Math.round(16 * effS);
+          rgba[idx + 3] =
+            a <= hazeFloor
+              ? 0
+              : Math.round(a * (1 - effS * 0.62 * (1 - a / LOW_ALPHA)));
         }
-      } else if (a < LOW_ALPHA) {
-        rgba[idx + 3] = Math.round(a * (1 - s * 0.65 * (1 - a / LOW_ALPHA)));
       }
     }
   }

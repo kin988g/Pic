@@ -113,6 +113,45 @@ test("applyRelight adds directional shading + rim separation while keeping alpha
   assert.deepEqual([...offBuf], [...copy]);
 });
 
+test("applyRelight 2.5D fallback preserves dark anodized albedo across studio-soft, dark-rim, metallic, and sculpt", () => {
+  const w = 96;
+  const h = 96;
+  const base = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const o = (y * w + x) * 4;
+      if (Math.abs(x - 48) <= 24 && Math.abs(y - 48) <= 32) {
+        base[o] = 44;
+        base[o + 1] = 46;
+        base[o + 2] = 50;
+        base[o + 3] = 255;
+      }
+    }
+  }
+  const origLum = 0.2126 * 44 + 0.7152 * 46 + 0.0722 * 50;
+
+  for (const preset of ["studio-soft", "dark-rim", "metallic", "sculpt"]) {
+    const buf = base.slice();
+    const env = preset === "studio-soft" ? [232, 236, 242] : [36, 41, 49];
+    applyRelight(buf, w, h, { preset }, env);
+    const lums = [];
+    for (let i = 0; i < w * h; i++) {
+      if (buf[i * 4 + 3] === 255) {
+        lums.push(
+          0.2126 * buf[i * 4] + 0.7152 * buf[i * 4 + 1] + 0.0722 * buf[i * 4 + 2],
+        );
+      }
+    }
+    lums.sort((a, b) => a - b);
+    const med = lums[Math.floor(lums.length / 2)];
+    const driftPct = Math.abs((med - origLum) / origLum) * 100;
+    assert.ok(
+      driftPct <= 8,
+      `2.5D ${preset} drifted dark anodized median by ${driftPct.toFixed(1)}% (L0=${origLum.toFixed(1)}, L1=${med.toFixed(1)})`,
+    );
+  }
+});
+
 test("applyRelightSmart routes to RTX 3090 IC-Light with LRU caching and falls back cleanly when offline", async () => {
   clearRelightCache();
   const w = 4,

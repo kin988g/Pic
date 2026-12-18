@@ -302,3 +302,90 @@ test("multi-pass foreground propagation and unbiased background unmixing clean w
     );
   }
 });
+
+test("white-backdrop dark-metal cutout placed on #253240 dark slate leaves <=15 luma halo with Template B defringe strength", () => {
+  const w = 14;
+  const h = 5;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  const fg = [44, 46, 50];
+  const whiteBg = [250, 250, 250];
+  const slateBg = [37, 50, 64]; // #253240
+  const bgL = 0.2126 * slateBg[0] + 0.7152 * slateBg[1] + 0.0722 * slateBg[2];
+  const alphas = [0, 0, 16, 64, 140, 210, 255, 255, 255, 255, 255, 255, 255, 255];
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const a = alphas[x];
+      const af = a / 255;
+      const i = (y * w + x) * 4;
+      rgba[i] = Math.round(af * fg[0] + (1 - af) * whiteBg[0]);
+      rgba[i + 1] = Math.round(af * fg[1] + (1 - af) * whiteBg[1]);
+      rgba[i + 2] = Math.round(af * fg[2] + (1 - af) * whiteBg[2]);
+      rgba[i + 3] = a;
+    }
+  }
+
+  applyDefringe(rgba, w, h, 0.68);
+  const row = 2;
+  let maxHalo = -Infinity;
+  for (const x of [2, 3, 4, 5]) {
+    const i = (row * w + x) * 4;
+    const af = rgba[i + 3] / 255;
+    const cr = af * rgba[i] + (1 - af) * slateBg[0];
+    const cg = af * rgba[i + 1] + (1 - af) * slateBg[1];
+    const cb = af * rgba[i + 2] + (1 - af) * slateBg[2];
+    const lum = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb;
+    maxHalo = Math.max(maxHalo, lum - bgL);
+  }
+  assert.ok(
+    maxHalo <= 15,
+    `expected max border halo over #253240 <= 15 luma, got ${maxHalo.toFixed(1)}`,
+  );
+});
+
+test("interior-seeded foreground propagation resists 1px BEN2 white-sweep dilation and clears sub-5% corner matte haze", () => {
+  // Simulate BEN2 slightly over-expanding alpha>=235 by 1px onto white sweep (x=6 has a=242, rgb=245)
+  // while interior opaque metal starts at x=7 (rgb=[44,46,50], a=255), plus empty corner haze (a=9) at x=0.
+  const w = 14;
+  const h = 5;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  const fg = [44, 46, 50];
+  const whiteBg = [248, 248, 248];
+  const alphas = [9, 0, 12, 56, 136, 205, 242, 255, 255, 255, 255, 255, 255, 255];
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const a = alphas[x];
+      const i = (y * w + x) * 4;
+      if (x <= 6) {
+        // White sweep bleed up through x=6 (1px dilated opaque boundary)
+        rgba[i] = whiteBg[0];
+        rgba[i + 1] = whiteBg[1];
+        rgba[i + 2] = whiteBg[2];
+      } else {
+        rgba[i] = fg[0];
+        rgba[i + 1] = fg[1];
+        rgba[i + 2] = fg[2];
+      }
+      rgba[i + 3] = a;
+    }
+  }
+
+  applyDefringe(rgba, w, h, 0.68);
+  const row = 2;
+
+  // Empty corner haze (a=9) must drop to 0 for Amazon #FFFFFF compliance
+  assert.equal(rgba[(row * w + 0) * 4 + 3], 0, "residual corner matte haze must clear to alpha=0");
+
+  // Opaque boundary pixel (x=6, a=242) must stay untouched (invariant)
+  assert.equal(rgba[(row * w + 6) * 4 + 3], 242);
+
+  // Semi-transparent fringe (x=4,5) must be purified toward interior dark metal (~44..50), NOT poisoned by white x=6!
+  for (const x of [4, 5]) {
+    const i = (row * w + x) * 4;
+    assert.ok(
+      rgba[i] < 110 && rgba[i + 1] < 110 && rgba[i + 2] < 110,
+      `expected fringe x=${x} purified toward interior dark metal despite dilated x=6, got [${rgba[i]},${rgba[i + 1]},${rgba[i + 2]}]`,
+    );
+  }
+});
