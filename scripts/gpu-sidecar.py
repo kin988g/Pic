@@ -112,7 +112,14 @@ def query_nvidia_gpu():
 
 
 def discover_models(models_dir: Path):
-    found = {"cutout": {}, "inpaint": None, "upscale": None, "iclight": None}
+    found = {
+        "cutout": {},
+        "inpaint": None,
+        "inpaint_lama": None,
+        "inpaint_migan": None,
+        "upscale": None,
+        "iclight": None,
+    }
     if not models_dir.is_dir():
         return found
     for p in sorted(models_dir.glob("*.onnx")):
@@ -123,10 +130,22 @@ def discover_models(models_dir: Path):
             found["cutout"]["birefnet"] = p
         elif re.search(r"is[-_]?net", name) and "isnet" not in found["cutout"]:
             found["cutout"]["isnet"] = p
-        elif re.search(r"(migan|lama|inpaint)", name) and found["inpaint"] is None:
-            found["inpaint"] = p
+        elif re.search(r"(migan|lama|inpaint)", name) and found["inpaint_migan"] is None:
+            found["inpaint_migan"] = p
         elif re.search(r"(realesr|esrgan|span|swin2sr|upscale)", name) and found["upscale"] is None:
             found["upscale"] = p
+
+    lama_exact = models_dir / "big-lama.pt"
+    if lama_exact.is_file():
+        found["inpaint_lama"] = lama_exact
+    else:
+        for p in sorted(models_dir.glob("*lama*.pt")):
+            if p.is_file():
+                found["inpaint_lama"] = p
+                break
+
+    found["inpaint"] = found["inpaint_lama"] or found["inpaint_migan"]
+
     ic_dir = models_dir / "ic-light"
     if (
         (ic_dir / "iclight_sd15_fc.safetensors").is_file()
@@ -136,7 +155,7 @@ def discover_models(models_dir: Path):
     return found
 
 
-def find_iclight_python(explicit: str = ""):
+def _iter_python_candidates(explicit: str = ""):
     candidates = []
     if explicit:
         candidates.append(explicit)
@@ -154,6 +173,11 @@ def find_iclight_python(explicit: str = ""):
         if key in seen:
             continue
         seen.add(key)
+        yield py
+
+
+def find_iclight_python(explicit: str = ""):
+    for py in _iter_python_candidates(explicit):
         try:
             r = subprocess.run(
                 [py, "-c", "import torch, diffusers, safetensors; assert torch.cuda.is_available()"],
@@ -166,6 +190,134 @@ def find_iclight_python(explicit: str = ""):
         except Exception:
             continue
     return None
+
+
+def find_torch_cuda_python(explicit: str = ""):
+    for py in _iter_python_candidates(explicit):
+        try:
+            r = subprocess.run(
+                [py, "-c", "import torch, numpy, PIL; assert torch.cuda.is_available()"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8,
+            )
+            if r.returncode == 0:
+                return py
+        except Exception:
+            continue
+    return None
+
+
+class LamaWorker:
+    def __init__(self, python_exe: str, model_path: Path):
+        self.python_exe = python_exe
+        self.model_path = model_path
+        self.worker_script = Path(__file__).resolve().parent / "lama-worker.py"
+        self.lock = threading.Lock()
+        self.proc = None
+
+    def _ensure_started(self):
+        if self.proc is not None and self.proc.poll() is None:
+            return
+        self.close()
+        print(
+            f"[gpu-sidecar] Starting Big-LaMa CUDA worker ({self.python_exe})...",
+            flush=True,
+        )
+        self.proc = subprocess.Popen(
+            [self.python_exe, str(self.worker_script), "--model", str(self.model_path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=None,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+        )
+        ready_line = self.proc.stdout.readline()
+        if not ready_line:
+            self.close()
+            raise RuntimeError("Big-LaMa worker exited before becoming ready")
+        msg = json.loads(ready_line)
+        if not msg.get("ready"):
+            self.close()
+            raise RuntimeError(f"Big-LaMa worker failed to initialize: {msg}")
+        print(f"[gpu-sidecar] Big-LaMa worker ready on {msg.get('device')}", flush=True)
+
+    def _send_request(self, payload: dict) -> dict:
+        self._ensure_started()
+        assert self.proc is not None and self.proc.stdin and self.proc.stdout
+        self.proc.stdin.write(json.dumps(payload) + "\n")
+        self.proc.stdin.flush()
+        resp_line = self.proc.stdout.readline()
+        if not resp_line:
+            self.close()
+            raise RuntimeError("Big-LaMa worker closed unexpectedly")
+        return json.loads(resp_line)
+
+    def inpaint(
+        self,
+        rgba_bytes: bytes,
+        mask_bytes: bytes,
+        width: int,
+        height: int,
+        max_side: int = 1024,
+        feather: int = 3,
+    ):
+        payload = {
+            "cmd": "inpaint",
+            "width": width,
+            "height": height,
+            "image_b64": base64.b64encode(rgba_bytes).decode("ascii"),
+            "mask_b64": base64.b64encode(mask_bytes).decode("ascii"),
+            "max_side": int(max_side or 1024),
+            "feather": int(feather if feather is not None else 3),
+        }
+        with self.lock:
+            last_err = None
+            for attempt in range(2):
+                try:
+                    resp = self._send_request(payload)
+                    if not resp.get("ok"):
+                        raise RuntimeError(resp.get("error", "Big-LaMa inference failed"))
+                    out_bytes = base64.b64decode(resp["image_b64"])
+                    if len(out_bytes) != width * height * 4:
+                        raise RuntimeError("Big-LaMa returned mismatched RGBA buffer length")
+                    provider = str(resp.get("provider") or "PyTorch-CUDA-BigLaMa")
+                    model_name = str(resp.get("model") or "big-lama")
+                    infer_ms = float(resp.get("time_ms") or 0.0)
+                    return out_bytes, width, height, provider, model_name, infer_ms
+                except (BrokenPipeError, OSError, RuntimeError) as exc:
+                    last_err = exc
+                    if attempt == 0 and (self.proc is None or self.proc.poll() is not None):
+                        print(
+                            f"[gpu-sidecar] Big-LaMa worker crashed ({exc}), restarting...",
+                            flush=True,
+                        )
+                        self.close()
+                        continue
+                    raise
+            raise last_err
+
+    def close(self):
+        if self.proc is not None:
+            proc = self.proc
+            self.proc = None
+            try:
+                if proc.poll() is None and proc.stdin:
+                    proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                    proc.stdin.flush()
+                    proc.wait(timeout=2)
+            except Exception:
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
 
 
 class ICLightSubprocess:
@@ -225,7 +377,12 @@ class ICLightSubprocess:
 
 
 class GpuModelRuntime:
-    def __init__(self, models_dir: Path, iclight_python: str = ""):
+    def __init__(
+        self,
+        models_dir: Path,
+        iclight_python: str = "",
+        lama_python: str = "",
+    ):
         self.models_dir = models_dir
         self.catalog = discover_models(models_dir)
         self.gpu_name, self.vram_mb = query_nvidia_gpu()
@@ -246,14 +403,41 @@ class GpuModelRuntime:
             if self.iclight_py and self.catalog["iclight"] is not None
             else None
         )
+        if self.catalog["inpaint_lama"] is not None:
+            self.lama_py = (
+                find_torch_cuda_python(lama_python)
+                if lama_python
+                else (self.iclight_py or find_torch_cuda_python())
+            )
+        else:
+            self.lama_py = None
+        self.lama = (
+            LamaWorker(self.lama_py, self.catalog["inpaint_lama"])
+            if self.lama_py and self.catalog["inpaint_lama"] is not None
+            else None
+        )
+
+    def inpaint_engines(self):
+        engines = []
+        if self.lama is not None:
+            engines.append("big-lama")
+        if (
+            ort is not None
+            and np is not None
+            and Image is not None
+            and self.catalog["inpaint_migan"] is not None
+        ):
+            engines.append("migan")
+        return engines
 
     def capabilities(self):
         caps = []
         if ort is not None and np is not None and Image is not None:
             if self.catalog["cutout"]:
                 caps.append("cutout")
-            if self.catalog["inpaint"] is not None:
-                caps.append("inpaint")
+        if self.inpaint_engines():
+            caps.append("inpaint")
+        if ort is not None and np is not None and Image is not None:
             if self.catalog["upscale"] is not None:
                 caps.append("upscale")
         if self.iclight is not None:
@@ -261,6 +445,12 @@ class GpuModelRuntime:
         return caps
 
     def summary(self):
+        inpaint_engines = self.inpaint_engines()
+        primary_inpaint = (
+            "big-lama"
+            if "big-lama" in inpaint_engines
+            else ("migan" if "migan" in inpaint_engines else None)
+        )
         return {
             "ok": True,
             "version": VERSION,
@@ -274,11 +464,15 @@ class GpuModelRuntime:
             "capabilities": self.capabilities(),
             "models": {
                 "cutout": sorted(self.catalog["cutout"].keys()),
-                "inpaint": self.catalog["inpaint"].name if self.catalog["inpaint"] else None,
+                "inpaint": primary_inpaint,
                 "upscale": self.catalog["upscale"].name if self.catalog["upscale"] else None,
                 "relight": "ic-light-sd15-fc" if self.iclight is not None else None,
             },
-            "runtimeReady": ort is not None and np is not None and Image is not None,
+            "engines": {
+                "inpaint": inpaint_engines,
+            },
+            "runtimeReady": (ort is not None and np is not None and Image is not None)
+            or self.lama is not None,
         }
 
     def _get_session(self, key: str, path: Path):
@@ -377,11 +571,13 @@ class GpuModelRuntime:
         rgba_arr[:, :, 3] = ((orig_a * alpha_full.astype(np.uint16) + 127) // 255).astype(np.uint8)
         return rgba_arr.tobytes(), width, height, used
 
-    def run_inpaint(self, rgba_bytes: bytes, mask_bytes: bytes, width: int, height: int):
-        path = self.catalog["inpaint"]
+    def _run_inpaint_migan(
+        self, rgba_bytes: bytes, mask_bytes: bytes, width: int, height: int
+    ):
+        path = self.catalog["inpaint_migan"]
         if path is None:
-            raise RuntimeError("No inpaint ONNX model found in models/")
-        sess, used = self._get_session("inpaint", path)
+            raise RuntimeError("No MI-GAN inpaint ONNX model found in models/")
+        sess, used = self._get_session("inpaint:migan", path)
         inputs = sess.get_inputs()
         in0 = inputs[0]
         shape = in0.shape
@@ -390,17 +586,31 @@ class GpuModelRuntime:
 
         rgba_arr = np.frombuffer(rgba_bytes, dtype=np.uint8).reshape((height, width, 4))
         mask_arr = np.frombuffer(mask_bytes, dtype=np.uint8).reshape((height, width))
+        mask_bin = mask_arr > 0
+
+        if not np.any(mask_bin):
+            return rgba_arr.tobytes(), width, height, used, "migan", 0.0
 
         rgb_img = Image.fromarray(rgba_arr[:, :, :3], mode="RGB")
-        mask_img = Image.fromarray((mask_arr > 0).astype(np.uint8) * 255, mode="L")
+        mask_img = Image.fromarray(mask_bin.astype(np.uint8) * 255, mode="L")
         if (target_w, target_h) != (width, height):
-            rgb_img = rgb_img.resize((target_w, target_h), Image.Resampling.BILINEAR)
-            mask_img = mask_img.resize((target_w, target_h), Image.Resampling.NEAREST)
+            is_downscale = target_w < width or target_h < height
+            rgb_resample = (
+                Image.Resampling.BOX if is_downscale else Image.Resampling.BILINEAR
+            )
+            mask_resample = (
+                Image.Resampling.BOX if is_downscale else Image.Resampling.NEAREST
+            )
+            # Paired BOX downsampling avoids bilinear bleed from corrupted hole pixels into known context
+            rgb_img = rgb_img.resize((target_w, target_h), rgb_resample)
+            mask_img = mask_img.resize((target_w, target_h), mask_resample)
 
         rgb = np.asarray(rgb_img, dtype=np.float32)
         hole = np.asarray(mask_img, dtype=np.uint8) > 0
 
-        if len(inputs) == 1 and len(shape) == 4 and shape[1] == 4:
+        is_migan_4ch = len(inputs) == 1 and len(shape) == 4 and shape[1] == 4
+        t_infer = time.perf_counter()
+        if is_migan_4ch:
             known = (~hole).astype(np.float32)
             ch0 = known - 0.5
             rgb_norm = (rgb / 127.5 - 1.0) * known[:, :, None]
@@ -413,15 +623,20 @@ class GpuModelRuntime:
             img_t = np.transpose(rgb / 255.0, (2, 0, 1))[None, ...].astype(np.float32)
             msk_t = hole.astype(np.float32)[None, None, ...]
             out = sess.run(None, {inputs[0].name: img_t, inputs[1].name: msk_t})[0]
+        infer_ms = (time.perf_counter() - t_infer) * 1000.0
 
         pred = np.squeeze(out).astype(np.float32)
         if pred.ndim == 3 and pred.shape[0] == 3:
             pred = np.transpose(pred, (1, 2, 0))
-        lo, hi = float(np.nanmin(pred)), float(np.nanmax(pred))
-        if hi <= 1.5 and lo < -0.25:
-            pred = pred * 127.5 + 127.5
-        elif hi <= 1.5 and lo >= -0.25:
-            pred = pred * 255.0
+        if is_migan_4ch:
+            # 4-channel MI-GAN always outputs [-1, 1] (may overshoot slightly >1.5 on bright studio whites)
+            pred = np.clip(pred, -1.0, 1.0) * 127.5 + 127.5
+        else:
+            lo, hi = float(np.nanmin(pred)), float(np.nanmax(pred))
+            if hi <= 2.5 and lo < -0.25:
+                pred = np.clip(pred, -1.0, 1.0) * 127.5 + 127.5
+            elif hi <= 1.5 and lo >= -0.25:
+                pred = np.clip(pred, 0.0, 1.0) * 255.0
         pred_u8 = np.clip(np.rint(pred), 0, 255).astype(np.uint8)
         if (target_w, target_h) != (width, height):
             pred_u8 = np.asarray(
@@ -430,10 +645,46 @@ class GpuModelRuntime:
                 ),
                 dtype=np.uint8,
             )
-        out_rgba = np.empty((height, width, 4), dtype=np.uint8)
-        out_rgba[:, :, :3] = pred_u8
-        out_rgba[:, :, 3] = 255
-        return out_rgba.tobytes(), width, height, used
+        out_rgba = rgba_arr.copy()
+        out_rgba[:, :, :3] = np.where(mask_bin[:, :, None], pred_u8, rgba_arr[:, :, :3])
+        return out_rgba.tobytes(), width, height, used, "migan", infer_ms
+
+    def run_inpaint(
+        self,
+        rgba_bytes: bytes,
+        mask_bytes: bytes,
+        width: int,
+        height: int,
+        engine: str = "auto",
+        max_side: int = 1024,
+        feather: int = 3,
+    ):
+        eng = str(engine or "auto").strip().lower()
+        if eng in ("auto", "big-lama", "lama"):
+            if self.lama is not None:
+                try:
+                    return self.lama.inpaint(
+                        rgba_bytes,
+                        mask_bytes,
+                        width,
+                        height,
+                        max_side=max_side,
+                        feather=feather,
+                    )
+                except Exception as exc:
+                    if eng == "auto" and self.catalog["inpaint_migan"] is not None:
+                        print(
+                            f"[gpu-sidecar] Big-LaMa failed ({exc}), falling back to MI-GAN",
+                            flush=True,
+                        )
+                        return self._run_inpaint_migan(rgba_bytes, mask_bytes, width, height)
+                    raise
+            if eng == "auto" and self.catalog["inpaint_migan"] is not None:
+                return self._run_inpaint_migan(rgba_bytes, mask_bytes, width, height)
+            raise RuntimeError("Big-LaMa model or CUDA PyTorch runtime unavailable")
+        if eng == "migan":
+            return self._run_inpaint_migan(rgba_bytes, mask_bytes, width, height)
+        raise ValueError(f"Unknown inpaint engine: {engine}")
 
     def run_upscale(self, rgba_bytes: bytes, width: int, height: int, target_scale: int = 2):
         path = self.catalog["upscale"]
@@ -503,7 +754,7 @@ def make_handler(token: str, runtime: GpuModelRuntime):
             self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
             self.send_header(
                 "Access-Control-Expose-Headers",
-                "x-image-width, x-image-height, x-provider, x-elapsed-ms",
+                "x-image-width, x-image-height, x-provider, x-model, x-time-ms, x-infer-ms, x-elapsed-ms",
             )
 
         def _authorized(self):
@@ -554,24 +805,40 @@ def make_handler(token: str, runtime: GpuModelRuntime):
                     return
 
                 t0 = time.perf_counter()
+                model_used = ""
+                infer_ms = None
                 if task == "cutout":
                     model = str(data.get("model", "ben2")).lower()
                     out, ow, oh, prov = runtime.run_cutout(rgba, width, height, model)
+                    model_used = model
                 elif task == "inpaint":
                     mask = base64.b64decode(data.get("maskBase64", ""))
                     if len(mask) != width * height:
                         self._send_json(400, {"error": "invalid mask buffer"})
                         return
-                    out, ow, oh, prov = runtime.run_inpaint(rgba, mask, width, height)
+                    engine = str(data.get("engine", "auto"))
+                    max_side = int(data.get("max_side", data.get("maxSide", 1024)))
+                    feather = int(data.get("feather", 3))
+                    out, ow, oh, prov, model_used, infer_ms = runtime.run_inpaint(
+                        rgba,
+                        mask,
+                        width,
+                        height,
+                        engine=engine,
+                        max_side=max_side,
+                        feather=feather,
+                    )
                 elif task == "upscale":
                     scale = int(data.get("targetScale", 2))
                     out, ow, oh, prov = runtime.run_upscale(rgba, width, height, scale)
+                    model_used = runtime.catalog["upscale"].name if runtime.catalog["upscale"] else "upscale"
                 else:
                     if runtime.iclight is None:
                         self._send_json(503, {"error": "IC-Light model or CUDA PyTorch runtime unavailable"})
                         return
                     out = runtime.iclight.relight(data)
                     ow, oh, prov = width, height, "PyTorch-CUDA-ICLight"
+                    model_used = "ic-light-sd15-fc"
 
                 elapsed_ms = int((time.perf_counter() - t0) * 1000)
                 self.send_response(200)
@@ -580,12 +847,20 @@ def make_handler(token: str, runtime: GpuModelRuntime):
                 self.send_header("x-image-width", str(ow))
                 self.send_header("x-image-height", str(oh))
                 self.send_header("x-provider", prov)
+                if model_used:
+                    self.send_header("x-model", model_used)
+                self.send_header("x-time-ms", str(elapsed_ms))
+                if infer_ms is not None:
+                    self.send_header("x-infer-ms", f"{infer_ms:.1f}")
                 self.send_header("x-elapsed-ms", str(elapsed_ms))
                 self.send_header("Content-Length", str(len(out)))
                 self.end_headers()
                 self.wfile.write(out)
             except Exception as exc:
                 self._send_json(500, {"error": str(exc)})
+
+        def address_string(self):
+            return self.client_address[0]
 
         def log_message(self, fmt, *args):
             print(f"[gpu-sidecar] {self.address_string()} - {fmt % args}", flush=True)
@@ -598,23 +873,32 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=7865)
     parser.add_argument("--token", default="")
-    parser.add_argument("--models", default="models")
+    parser.add_argument("--models", "--models-dir", dest="models", default="models")
     parser.add_argument("--ic-light-python", default="")
+    parser.add_argument("--lama-python", default="")
     args = parser.parse_args()
 
     models_dir = Path(args.models).resolve()
-    runtime = GpuModelRuntime(models_dir, iclight_python=args.ic_light_python)
+    runtime = GpuModelRuntime(
+        models_dir,
+        iclight_python=args.ic_light_python,
+        lama_python=args.lama_python,
+    )
     info = runtime.summary()
     server = ThreadingHTTPServer((args.host, args.port), make_handler(args.token, runtime))
     print(
         f"[gpu-sidecar] Listening on http://{args.host}:{args.port} "
         f"device={info['device']} provider={info['provider']} "
-        f"caps={info['capabilities']} models={info['models']}",
+        f"caps={info['capabilities']} models={info['models']} engines={info['engines']}",
         flush=True,
     )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
+        pass
+    finally:
+        if runtime.lama is not None:
+            runtime.lama.close()
         if runtime.iclight is not None:
             runtime.iclight.close()
         server.server_close()
