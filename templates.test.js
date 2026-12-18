@@ -86,6 +86,7 @@ test("builtin CIKR templates lock 1024 canvas, logo position and valid layers", 
     assert.ok(layers.some((l) => l.type === "text" && l.align === "left" && l.weight === "900"));
     if (tpl.id === "cikr-visual-dark") {
       assert.deepEqual(built.defringe, { strength: 0.45, halo: 0.4 });
+      assert.equal(built.relight.preset, "dark-rim");
       assert.deepEqual(built.shadow, {
         enabled: true,
         mode: "ground",

@@ -13,6 +13,13 @@ import {
   drawBacklight,
 } from "./defringe";
 import {
+  setupRelight,
+  normalizeRelight,
+  activeRelight,
+  applyRelight,
+  resolveEnvColor,
+} from "./relight";
+import {
   setupDeskew,
   normalizeDeskew,
   estimateDeskewAngle,
@@ -31,6 +38,7 @@ import {
   shouldUpscale,
   upscaleSource,
   upscaleSignature,
+  loadUpscaleModel,
 } from "./upscale";
 import { photoWarnings } from "./photo-check";
 import { decodePhoto } from "./decode.js";
@@ -241,7 +249,13 @@ function removeBackground(ctx, w, h, diff) {
   ctx.putImageData(pixels, 0, 0);
 }
 import { setupDrag } from "./drag";
-import { setupOCR, drawOCR, normalizeOCR, recognize } from "./ocr";
+import {
+  setupOCR,
+  drawOCR,
+  normalizeOCR,
+  recognize,
+  loadTextDetModel,
+} from "./ocr";
 import {
   setupCleanup,
   normalizeCleanup,
@@ -253,7 +267,12 @@ import {
   filterOcrRegions,
   mergeAutoRegions,
 } from "./cleanup";
-import { inpaintRegions, getInpaintModelVersion } from "./inpaint";
+import {
+  inpaintRegions,
+  getInpaintModelVersion,
+  loadInpaintModel,
+} from "./inpaint";
+import { fetchLocalModelManifest, syncLocalModels } from "./local-models";
 import { setupRules } from "./rules";
 import { setupPresets } from "./presets";
 import {
@@ -294,6 +313,7 @@ const tone = setupEnhance($("enhance"), preview, () =>
 const upscale = setupUpscale($("upscale"), preview);
 const shadow = setupShadow($("shadow"), preview);
 const defringe = setupDefringe($("defringe"), preview);
+const relight = setupRelight($("relight"), preview);
 const deskew = setupDeskew($("deskew"), preview);
 const collage = setupCollage($("collage"), preview);
 const cleanup = setupCleanup(
@@ -395,11 +415,70 @@ $("weightsClear").onclick = async () => {
   await describeWeights("已删除");
   preview();
 };
+let localPackEntries = [];
+let detectedGpuCaps = null;
 detectGPU().then((gpu) => {
+  detectedGpuCaps = gpu;
   const v = variants[recommend(gpu)];
   $("weightsGet").textContent =
     "下载 " + v.label + "（" + Math.round(v.bytes / 1048576) + " MiB）";
 });
+fetchLocalModelManifest().then((entries) => {
+  localPackEntries = entries;
+  const packEl = $("localPack");
+  const infoEl = $("localPackInfo");
+  if (!packEl || !entries.length) return;
+  const totalMB = Math.round(
+    entries.reduce((sum, e) => sum + e.bytes, 0) / 1048576,
+  );
+  infoEl.textContent = `检测到本机 models/ 目录共 ${entries.length} 个可商用 ONNX 模型（约 ${totalMB} MB）：${entries.map((e) => e.file).join("、")}。点击下方按钮自动校验并缓存到浏览器，无需逐个挑选文件。`;
+  packEl.hidden = false;
+  $("models").hidden = false;
+  const summaryEl = $("models").querySelector("summary");
+  if (summaryEl) {
+    summaryEl.textContent = `本地 AI 模型包（本机就绪 ${entries.length} 个）`;
+  }
+});
+if ($("localPackSync")) {
+  $("localPackSync").onclick = async () => {
+    const syncBtn = $("localPackSync");
+    if (!localPackEntries.length || syncBtn.disabled) return;
+    syncBtn.disabled = true;
+    weightControls.forEach((id) => ($(id).disabled = true));
+    try {
+      const gpu = detectedGpuCaps ?? (await detectGPU());
+      const res = await syncLocalModels({
+        entries: localPackEntries,
+        gpu,
+        skipFp16WithoutGpu: !(gpu && gpu.f16),
+        onProgress: ({ index, total, item, phase }) => {
+          $("weightsStatus").textContent =
+            `${phase === "fetch" ? "正在读取" : "正在缓存"} (${index}/${total})：${item.file}…`;
+        },
+        loaders: {
+          cutout: (file) => addWeights(file),
+          inpaint: (file) => loadInpaintModel(file),
+          upscale: (file) => loadUpscaleModel(file),
+          "text-det": (file) => loadTextDetModel(file),
+        },
+      });
+      await Promise.all([
+        describeWeights(
+          `本机模型包已载入 ${res.loaded.length}/${res.total} 个` +
+            (res.failed.length ? `（${res.failed.length} 个跳过）` : "，全引擎就绪"),
+        ),
+        upscale.refreshModels?.(),
+        cleanup.refreshModels?.(),
+      ]);
+      preview();
+    } catch (err) {
+      $("weightsStatus").textContent = "一键载入失败：" + (err?.message || err);
+    } finally {
+      syncBtn.disabled = false;
+      weightControls.forEach((id) => ($(id).disabled = false));
+    }
+  };
+}
 describeWeights();
 let mask = [];
 function capture() {
@@ -414,6 +493,7 @@ function capture() {
     model: val("net"),
     shadow: shadow.get(),
     defringe: defringe.get(),
+    relight: relight.get(),
     deskew: deskew.get(),
     collage: collage.get(),
     enhance: tone.get(),
@@ -470,6 +550,7 @@ function normalize(data) {
     model: normalizeModel(data),
     shadow: normalizeShadow(data.shadow),
     defringe: normalizeDefringe(data.defringe),
+    relight: normalizeRelight(data.relight),
     deskew: normalizeDeskew(data.deskew),
     collage: normalizeCollage(data.collage),
     enhance: normalizeEnhance(data.enhance),
@@ -524,6 +605,7 @@ function populate(value) {
   $("net").value = data.model;
   shadow.set(data.shadow);
   defringe.set(data.defringe);
+  relight.set(data.relight);
   deskew.set(data.deskew);
   collage.set(data.collage);
   cleanup.set(data.cleanup);
@@ -830,6 +912,17 @@ async function render(
         const warning = enhance(t, d.enhance, workingSource);
         if (warning) warnings.push(warning);
       }
+      if (activeRelight(d.relight)) {
+        const pixels = t.getImageData(0, 0, width, height);
+        applyRelight(
+          pixels.data,
+          width,
+          height,
+          d.relight,
+          resolveEnvColor(d.bg, d.bgStyle),
+        );
+        t.putImageData(pixels, 0, 0);
+      }
       return temp;
     }
     function composite(source, rect, crop = null) {
@@ -917,6 +1010,17 @@ async function render(
                 seenWarnings.add(warning);
                 warnings.push(warning);
               }
+            }
+            if (activeRelight(d.relight)) {
+              const pixels = t.getImageData(0, 0, tw, th);
+              applyRelight(
+                pixels.data,
+                tw,
+                th,
+                d.relight,
+                resolveEnvColor(d.bg, d.bgStyle),
+              );
+              t.putImageData(pixels, 0, 0);
             }
             temp = deskewSurface(temp);
             t = temp.getContext("2d", { willReadFrequently: true });
@@ -1058,6 +1162,7 @@ async function render(
         d.mode === "solid" ||
         activeEnhance(d.enhance) ||
         d.defringe.strength > 0 ||
+        activeRelight(d.relight) ||
         (hasCleanup && d.mode !== "keep")
       ) {
         const temp = prepare(
@@ -1509,7 +1614,8 @@ async function preview() {
     const boxes = {},
       d = routed ? normalize(preset.settings) : capture();
     $("modelOption").hidden = $("edgeOption").hidden;
-    $("models").hidden = !isAI(d) && $("edgeOption").hidden;
+    $("models").hidden =
+      !isAI(d) && $("edgeOption").hidden && !localPackEntries.length;
     if (isAI(d) && !modelReady(d.model)) $("models").open = true;
     const aiBusy = isAI(d) && d.workflow.includes("subject");
     const autoTextBusy = !!d.cleanup?.autoText;

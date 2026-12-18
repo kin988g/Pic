@@ -747,6 +747,30 @@ body:has(#welcome:not([hidden])) header :is(#gallery, #scope, #save) {
   padding: 6px 9px;
   font-size: 12px;
 }
+#relight .relight-panel summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+#relight .relight-body,
+#relight .relight-fields {
+  display: grid;
+  gap: 10px;
+}
+#relight .relight-body {
+  margin-top: 10px;
+}
+#relight .relight-fields output {
+  min-width: 3.2em;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: #57647c;
+}
+#models .local-pack {
+  background: #f0f7ff;
+  border-color: #bfd7f8;
+}
 #cleanup .cleanup-inpaint-actions button {
   padding: 5px 9px;
   font-size: 12px;

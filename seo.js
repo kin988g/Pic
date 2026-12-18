@@ -84,6 +84,13 @@ export function amazonMainSettings(baseSettings = {}) {
       ...(base.defringe ?? {}),
       halo: 0,
     },
+    relight: {
+      preset: "off",
+      strength: 0,
+      angle: -45,
+      rim: 0,
+      wrap: 0,
+    },
     collage: {
       ...(base.collage ?? {}),
       on: false,

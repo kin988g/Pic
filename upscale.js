@@ -1199,12 +1199,15 @@ export function setupUpscale(container, refresh) {
     }
   };
 
-  storedUpscaleModel().then((info) => {
-    if (!info) return;
-    modelInfo = info;
+  async function refreshModels() {
+    const info = await storedUpscaleModel();
+    modelInfo = info || null;
+    customMessage = "";
     sync();
-  });
+  }
+
+  refreshModels();
 
   set();
-  return { get, set };
+  return { get, set, refreshModels };
 }

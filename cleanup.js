@@ -853,5 +853,8 @@ export function setupCleanup(container, getOriginal, scanText, refresh) {
       state = normalizeCleanup(value);
       renderUI();
     },
+    async refreshModels() {
+      await Promise.all([refreshModelStatus(), refreshDetStatus()]);
+    },
   };
 }

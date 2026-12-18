@@ -162,6 +162,7 @@ export const builtinTemplates = [
           elevation: 18,
         },
         defringe: { strength: 0, halo: 0 },
+        relight: { preset: "off", strength: 0, angle: -45, rim: 0, wrap: 0 },
         layers: buildInfoTableLayers(),
       };
     },
@@ -201,6 +202,13 @@ export const builtinTemplates = [
           elevation: 16,
         },
         defringe: { strength: 0.45, halo: 0.4 },
+        relight: {
+          preset: "dark-rim",
+          strength: 34,
+          angle: -42,
+          rim: 46,
+          wrap: 22,
+        },
         layers: [
           barLayer({
             x: ORANGE_BAR_X,
@@ -258,6 +266,7 @@ export const builtinTemplates = [
           elevation: 18,
         },
         defringe: { strength: 0, halo: 0 },
+        relight: { preset: "off", strength: 0, angle: -45, rim: 0, wrap: 0 },
         layers: [
           barLayer({
             x: ORANGE_BAR_X,

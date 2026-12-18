@@ -107,7 +107,17 @@
         <article id="routes"></article>
       </div>
       <details id="models" hidden>
-        <summary>本地抠图模型</summary>
+        <summary>本地 AI 模型包</summary>
+        <div id="localPack" class="model-group local-pack" hidden>
+          <div class="model-group-head">
+            <strong>本机已下载全套可商用模型（一键载入）</strong>
+            <span class="license-badge commercial">[免手动选文件]</span>
+          </div>
+          <small id="localPackInfo"></small>
+          <div class="model-actions">
+            <button type="button" id="localPackSync">一键载入全部本机模型</button>
+          </div>
+        </div>
         <div class="model-group">
           <div class="model-group-head">
             <strong>可商用高精度模型（BEN2 / BiRefNet / IS-Net 本地载入）</strong>
@@ -224,6 +234,7 @@
           <article id="enhance"></article>
           <article id="upscale"></article>
           <article id="defringe"></article>
+          <article id="relight"></article>
           <article id="shadow"></article>
           <article id="collage"></article>
           <article id="drag"></article>
