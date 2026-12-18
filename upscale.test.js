@@ -506,3 +506,32 @@ test("upscaleSource caches results by (file, settings) and caps output max edge 
     globalThis.ImageData = prevImageData;
   }
 });
+
+test("upscaleEdgeDirected2x uses premultiplied alpha so transparent PNG edges never bleed white or black halos", () => {
+  const w = 16;
+  const h = 16;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      if (x >= 8) {
+        rgba[i] = rgba[i + 1] = rgba[i + 2] = 30;
+        rgba[i + 3] = 255;
+      } else {
+        rgba[i] = rgba[i + 1] = rgba[i + 2] = 255;
+        rgba[i + 3] = 0;
+      }
+    }
+  }
+  const up = upscaleEdgeDirected2x(rgba, w, h, 25);
+  for (let x = 0; x < up.width; x++) {
+    const i = (16 * up.width + x) * 4;
+    if (up.data[i + 3] > 0) {
+      assert.equal(
+        up.data[i],
+        30,
+        `expected zero white halo bleed at x=${x} (A=${up.data[i + 3]}), got R=${up.data[i]}`,
+      );
+    }
+  }
+});

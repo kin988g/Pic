@@ -291,3 +291,43 @@ test("inpaint engine registers with shared onnx-pool modelManager", async () => 
   await modelManager.release("inpaint");
   assert.equal(modelManager.isLoaded("inpaint"), false);
 });
+
+test("inpaintDiffusion multi-scale pyramid removes large 60x40 hole on grainy gradient without medial-axis cliffs", () => {
+  const w = 140;
+  const h = 100;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  const mask = new Uint8Array(w * h);
+  const gt = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const base = 100 + (x / w) * 80 + (y / h) * 30;
+      const hash = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;
+      const grain = (hash - Math.floor(hash) - 0.5) * 10;
+      const v = Math.max(0, Math.min(255, Math.round(base + grain)));
+      gt[y * w + x] = base;
+      const i = (y * w + x) * 4;
+      rgba[i] = rgba[i + 1] = rgba[i + 2] = v;
+      rgba[i + 3] = 255;
+      if (x >= 40 && x < 100 && y >= 30 && y < 70) {
+        mask[y * w + x] = 1;
+        rgba[i] = rgba[i + 1] = rgba[i + 2] = 20;
+      }
+    }
+  }
+  const out = inpaintDiffusion(rgba, mask, w, h, 6);
+  let mae = 0;
+  let cnt = 0;
+  let maxJump = 0;
+  for (let y = 30; y < 70; y++) {
+    for (let x = 40; x < 100; x++) {
+      const v = out[(y * w + x) * 4];
+      mae += Math.abs(v - gt[y * w + x]);
+      if (x > 40) {
+        maxJump = Math.max(maxJump, Math.abs(v - out[(y * w + x - 1) * 4]));
+      }
+      cnt++;
+    }
+  }
+  assert.ok(mae / cnt < 3.5, `expected large-hole MAE < 3.5, got ${(mae / cnt).toFixed(2)}`);
+  assert.ok(maxJump < 16, `expected no medial-axis cliff (<16), got maxJump=${maxJump}`);
+});

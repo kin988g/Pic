@@ -303,7 +303,9 @@ export function drawGroundShadow(
     coreCtx.fillRect(0, 0, mw, mh);
   }
 
-  // Prepare offscreen Contact AO mask directly from the real bottom 14% silhouette band.
+  // Prepare offscreen Contact AO mask directly from the real bottom 14% silhouette band,
+  // modulated column-by-column by actual ground contact proximity (maxY - bottomY[x])
+  // so curved, tilted, or multi-foot bases only cast tight occlusion where they touch ground.
   const bandH = Math.max(1, Math.round(footprint.subjectHeight * 0.14));
   const bandTop = Math.max(0, footprint.maxY + 1 - bandH);
   const bandSrcH = Math.max(1, footprint.maxY + 1 - bandTop);
@@ -321,6 +323,30 @@ export function drawGroundShadow(
     contactCtx.fillStyle = aoFade;
     contactCtx.fillRect(0, 0, mw, bandSrcH);
   }
+  if (
+    footprint.bottomY &&
+    typeof contactCtx.getImageData === "function" &&
+    typeof contactCtx.putImageData === "function"
+  ) {
+    const img = contactCtx.getImageData(0, 0, mw, bandSrcH);
+    const data = img.data;
+    const tol = Math.max(1, footprint.contactTol || 1);
+    const invTol2 = 1 / (tol * tol);
+    for (let cx = 0; cx < mw; cx++) {
+      const by = footprint.bottomY[cx];
+      let colFactor = 0;
+      if (by >= 0) {
+        const gap = Math.max(0, footprint.maxY - by);
+        colFactor = Math.exp(-gap * gap * invTol2 * 2.2);
+      }
+      if (colFactor >= 0.995) continue;
+      for (let cy = 0; cy < bandSrcH; cy++) {
+        const ai = (cy * mw + cx) * 4 + 3;
+        data[ai] = Math.round(data[ai] * colFactor);
+      }
+    }
+    contactCtx.putImageData(img, 0, 0);
+  }
 
   ctx.save();
   try {
@@ -332,7 +358,7 @@ export function drawGroundShadow(
       subjH * (0.055 + soft * 0.045 + elev * 0.04),
     );
     const ambCx = footCenterX + off * w * 0.08;
-    const ambCy = groundY + subjH * (0.015 + elev * 0.025);
+    const ambCy = groundY + subjH * (0.02 + elev * 0.03);
     const ambBlur = Math.max(4, (10 + 18 * soft) * unit);
     const ambAlpha = Math.min(0.38, op * (0.34 + 0.08 * soft));
     ctx.save();
@@ -355,12 +381,13 @@ export function drawGroundShadow(
     ctx.fill();
     ctx.restore();
 
-    // Layer 2 (middle): Core Ground Shadow — perspective compressed along groundY with light skew.
+    // Layer 2 (middle): Core Ground Shadow — perspective compressed along groundY with light skew
+    // and clear floor projection beneath/beside the grounded base.
     const compressY = 0.16 + 0.14 * elev;
-    const skewX = off * (0.42 + 0.38 * elev);
-    const shiftX = off * w * (0.02 + 0.03 * elev);
-    const baseDrop = subjH * (0.02 + 0.04 * elev);
-    const coreBlur = Math.max(1.5, (4.5 + 16 * soft + 4 * elev) * unit);
+    const skewX = off * (0.45 + 0.4 * elev);
+    const shiftX = off * w * (0.035 + 0.055 * elev);
+    const baseDrop = subjH * (0.05 + 0.08 * elev);
+    const coreBlur = Math.max(1.5, (4.5 + 15 * soft + 4 * elev) * unit);
     const coreAlpha = Math.min(0.68, op * 0.62);
     ctx.save();
     ctx.filter = "blur(" + coreBlur.toFixed(2) + "px)";

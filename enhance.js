@@ -338,7 +338,8 @@ export function applyClarityAndSharpen(
     boxPassH(bufL1, bufA1, bufL2, bufA2, width, height, radius);
     boxPassV(bufL2, bufA2, bufL1, bufA1, width, height, radius);
 
-    const amount = (c / 100) * 0.75;
+    const amount = (c / 100) * 0.78;
+    const knee = 0.14;
     for (let i = 0; i < n; i++) {
       const a = alpha[i];
       if (a <= 0) continue;
@@ -346,8 +347,12 @@ export function applyClarityAndSharpen(
       if (wA <= 1e-6) continue;
       const l = luma[i];
       const lBlur = bufL1[i] / wA;
+      const rawDetail = l - lBlur;
+      // Soft knee compresses high-contrast step boundaries to prevent dark/bright HDR halos
+      // while preserving full micro-contrast punch on fine matte/metallic textures.
+      const softDetail = rawDetail / (1 + Math.abs(rawDetail) / knee);
       const midtoneWeight = 4 * l * (1 - l);
-      delta[i] += amount * (l - lBlur) * midtoneWeight;
+      delta[i] += amount * softDetail * midtoneWeight;
     }
   }
 
@@ -362,23 +367,51 @@ export function applyClarityAndSharpen(
     gauss3PassH(bufL1, bufA1, bufL2, bufA2, width, height);
     gauss3PassV(bufL2, bufA2, bufL1, bufA1, width, height);
 
-    const amount = (s / 100) * 1.4;
-    for (let i = 0; i < n; i++) {
-      const a = alpha[i];
-      if (a <= 0) continue;
-      const wA = bufA1[i];
-      if (wA <= 1e-6) continue;
-      const l = luma[i];
-      const lBlur = bufL1[i] / wA;
-      const detail = l - lBlur;
-      const absDetail = Math.abs(detail);
-      if (absDetail <= SHARPEN_THRESHOLD) continue;
-      const gate = smoothstep(
-        SHARPEN_THRESHOLD,
-        SHARPEN_THRESHOLD * 2,
-        absDetail,
-      );
-      delta[i] += clamp(amount * detail * gate, -0.35, 0.35);
+    const amount = (s / 100) * 1.35;
+    const overshootMargin = 0.035;
+    for (let y = 0; y < height; y++) {
+      const row = y * width;
+      const y0 = y > 0 ? y - 1 : 0;
+      const y1 = y + 1 < height ? y + 1 : height - 1;
+      for (let x = 0; x < width; x++) {
+        const i = row + x;
+        const a = alpha[i];
+        if (a <= 0) continue;
+        const wA = bufA1[i];
+        if (wA <= 1e-6) continue;
+        const l = luma[i];
+        const lBlur = bufL1[i] / wA;
+        const detail = l - lBlur;
+        const absDetail = Math.abs(detail);
+        if (absDetail <= SHARPEN_THRESHOLD) continue;
+        const gate = smoothstep(
+          SHARPEN_THRESHOLD,
+          SHARPEN_THRESHOLD * 2,
+          absDetail,
+        );
+
+        // Compute 3x3 visible local luminance extrema for anti-ringing clamping.
+        let lMin = l;
+        let lMax = l;
+        const x0 = x > 0 ? x - 1 : 0;
+        const x1 = x + 1 < width ? x + 1 : width - 1;
+        for (let ny = y0; ny <= y1; ny++) {
+          const nRow = ny * width;
+          for (let nx = x0; nx <= x1; nx++) {
+            const ni = nRow + nx;
+            if (alpha[ni] < 0.25) continue;
+            const nl = luma[ni];
+            if (nl < lMin) lMin = nl;
+            if (nl > lMax) lMax = nl;
+          }
+        }
+        const sharpTarget = clamp(
+          l + clamp(amount * detail * gate, -0.3, 0.3),
+          Math.max(0, lMin - overshootMargin),
+          Math.min(1, lMax + overshootMargin),
+        );
+        delta[i] += sharpTarget - l;
+      }
     }
   }
 
@@ -392,10 +425,30 @@ export function applyClarityAndSharpen(
     const lNext = clamp(l + d * edgeWeight, 0, 1);
     const p = i * 4;
     if (l > 1e-4) {
+      const r0 = rgba[p];
+      const g0 = rgba[p + 1];
+      const b0 = rgba[p + 2];
       const ratio = lNext / l;
-      rgba[p] = clamp(Math.round(rgba[p] * ratio), 0, 255);
-      rgba[p + 1] = clamp(Math.round(rgba[p + 1] * ratio), 0, 255);
-      rgba[p + 2] = clamp(Math.round(rgba[p + 2] * ratio), 0, 255);
+      const peak = Math.max(r0, g0, b0);
+      if (ratio > 1 && peak > 0 && peak * ratio > 255) {
+        // Hue-preserving highlight lift: scale proportionally up to the channel ceiling,
+        // then apply only a gentle damped neutral lift so bright saturated reds/oranges
+        // never shift pink or yellow at sharp boundaries.
+        const safeRatio = 255 / peak;
+        const rSafe = r0 * safeRatio;
+        const gSafe = g0 * safeRatio;
+        const bSafe = b0 * safeRatio;
+        const lSafe =
+          (LUMA_R * rSafe + LUMA_G * gSafe + LUMA_B * bSafe) / 255;
+        const extra = clamp((lNext - lSafe) * 0.25, 0, 0.08);
+        rgba[p] = clamp(Math.round(rSafe + (255 - rSafe) * extra), 0, 255);
+        rgba[p + 1] = clamp(Math.round(gSafe + (255 - gSafe) * extra), 0, 255);
+        rgba[p + 2] = clamp(Math.round(bSafe + (255 - bSafe) * extra), 0, 255);
+      } else {
+        rgba[p] = clamp(Math.round(r0 * ratio), 0, 255);
+        rgba[p + 1] = clamp(Math.round(g0 * ratio), 0, 255);
+        rgba[p + 2] = clamp(Math.round(b0 * ratio), 0, 255);
+      }
     } else {
       const add = Math.round((lNext - l) * 255);
       rgba[p] = clamp(rgba[p] + add, 0, 255);

@@ -204,7 +204,7 @@ export function bilateralDenoise3x3(rgba, width, height, denoise = 25) {
   const d = strength / 100;
   const sigmaR = 8 + d * 30;
   const invTwoSigma2 = 1 / (2 * sigmaR * sigmaR);
-  const mix = Math.min(1, 0.35 + d * 0.65);
+  const mix = Math.min(1, 0.15 + d * 0.85);
 
   // Precompute range weight LUT indexed by quantized mean squared RGB diff (0..65025 -> /4)
   const lutSize = 16257;
@@ -268,7 +268,8 @@ export function bilateralDenoise3x3(rgba, width, height, denoise = 25) {
 
       for (let k = 0; k < 16; k += 2) {
         const ni = neighbors[k];
-        if (rgba[ni + 3] === 0) continue;
+        const na = rgba[ni + 3];
+        if (na === 0) continue;
         const nr = rgba[ni];
         const ng = rgba[ni + 1];
         const nb = rgba[ni + 2];
@@ -277,7 +278,7 @@ export function bilateralDenoise3x3(rgba, width, height, denoise = 25) {
         const db = nb - b0;
         const meanDist2 = (dr * dr + dg * dg + db * db) / 3;
         const lutIdx = Math.min(lutSize - 1, meanDist2 >> 2);
-        const w = neighbors[k + 1] * rangeLUT[lutIdx];
+        const w = neighbors[k + 1] * rangeLUT[lutIdx] * (na / 255);
         sumR += nr * w;
         sumG += ng * w;
         sumB += nb * w;
@@ -330,7 +331,18 @@ export function upscaleEdgeDirected2x(rgba, width, height, denoise = 25) {
   const maxX = w - 1;
   const maxY = h - 1;
 
+  // Detect transparency so transparent PNG cutouts use premultiplied-alpha resampling
+  // and never bleed hidden RGB colors from A=0 pixels into anti-aliased edges.
+  let hasTransparency = false;
+  for (let i = 3; i < src.length; i += 4) {
+    if (src[i] < 255) {
+      hasTransparency = true;
+      break;
+    }
+  }
+
   // Pass 2A: Horizontal 4-tap Catmull-Rom -> intermediate Float32 buffer (outW * h * 4)
+  // When transparent pixels exist, channels 0..2 store premultiplied RGB (C * A / 255).
   const horiz = new Float32Array(outW * h * 4);
   for (let y = 0; y < h; y++) {
     const srcRow = y * w;
@@ -355,17 +367,35 @@ export function upscaleEdgeDirected2x(rgba, width, height, denoise = 25) {
       const w2 = wt[2];
       const w3 = wt[3];
 
-      horiz[di] = src[i0] * w0 + src[i1] * w1 + src[i2] * w2 + src[i3] * w3;
-      horiz[di + 1] =
-        src[i0 + 1] * w0 +
-        src[i1 + 1] * w1 +
-        src[i2 + 1] * w2 +
-        src[i3 + 1] * w3;
-      horiz[di + 2] =
-        src[i0 + 2] * w0 +
-        src[i1 + 2] * w1 +
-        src[i2 + 2] * w2 +
-        src[i3 + 2] * w3;
+      if (hasTransparency) {
+        const p0 = (src[i0 + 3] / 255) * w0;
+        const p1 = (src[i1 + 3] / 255) * w1;
+        const p2 = (src[i2 + 3] / 255) * w2;
+        const p3 = (src[i3 + 3] / 255) * w3;
+        horiz[di] = src[i0] * p0 + src[i1] * p1 + src[i2] * p2 + src[i3] * p3;
+        horiz[di + 1] =
+          src[i0 + 1] * p0 +
+          src[i1 + 1] * p1 +
+          src[i2 + 1] * p2 +
+          src[i3 + 1] * p3;
+        horiz[di + 2] =
+          src[i0 + 2] * p0 +
+          src[i1 + 2] * p1 +
+          src[i2 + 2] * p2 +
+          src[i3 + 2] * p3;
+      } else {
+        horiz[di] = src[i0] * w0 + src[i1] * w1 + src[i2] * w2 + src[i3] * w3;
+        horiz[di + 1] =
+          src[i0 + 1] * w0 +
+          src[i1 + 1] * w1 +
+          src[i2 + 1] * w2 +
+          src[i3 + 1] * w3;
+        horiz[di + 2] =
+          src[i0 + 2] * w0 +
+          src[i1 + 2] * w1 +
+          src[i2 + 2] * w2 +
+          src[i3 + 2] * w3;
+      }
       horiz[di + 3] =
         src[i0 + 3] * w0 +
         src[i1 + 3] * w1 +
@@ -418,6 +448,29 @@ export function upscaleEdgeDirected2x(rgba, width, height, denoise = 25) {
       const hi2 = (hRow2 + ox) * 4;
       const hi3 = (hRow3 + ox) * 4;
 
+      const a00 = src[p00 + 3];
+      const a10 = src[p10 + 3];
+      const a01 = src[p01 + 3];
+      const a11 = src[p11 + 3];
+      const aVal =
+        horiz[hi0 + 3] * w0 +
+        horiz[hi1 + 3] * w1 +
+        horiz[hi2 + 3] * w2 +
+        horiz[hi3 + 3] * w3;
+      const aMin = Math.min(a00, a10, a01, a11);
+      const aMax = Math.max(a00, a10, a01, a11);
+      const outA = Math.round(clamp(aVal, aMin, aMax));
+      const di = (outRow + ox) * 4;
+      stage2[di + 3] = outA;
+
+      if (hasTransparency && outA === 0) {
+        stage2[di] = 0;
+        stage2[di + 1] = 0;
+        stage2[di + 2] = 0;
+        continue;
+      }
+
+      const allOpaque = !hasTransparency || aMin === 255;
       const l00 = lumaAt(src, p00);
       const l10 = lumaAt(src, p10);
       const l01 = lumaAt(src, p01);
@@ -426,13 +479,14 @@ export function upscaleEdgeDirected2x(rgba, width, height, denoise = 25) {
       const dAnti = Math.abs(l10 - l01);
       const diagEnergy = Math.max(dMain, dAnti);
       const diagAniso = Math.abs(dMain - dAnti) / (dMain + dAnti + 12);
-      const edgeBlend =
-        clamp((diagEnergy - 12) / 36, 0, 1) *
-        clamp((diagAniso - 0.25) / 0.5, 0, 1) *
-        0.72;
+      const edgeBlend = allOpaque
+        ? clamp((diagEnergy - 12) / 36, 0, 1) *
+          clamp((diagAniso - 0.25) / 0.5, 0, 1) *
+          0.72
+        : 0;
       const antiFlat = dAnti < dMain;
+      const invAlpha = hasTransparency ? 255 / Math.max(1, aVal) : 1;
 
-      const di = (outRow + ox) * 4;
       for (let c = 0; c < 3; c++) {
         const c00 = src[p00 + c];
         const c10 = src[p10 + c];
@@ -445,16 +499,18 @@ export function upscaleEdgeDirected2x(rgba, width, height, denoise = 25) {
           horiz[hi2 + c] * w2 +
           horiz[hi3 + c] * w3;
 
+        if (hasTransparency) {
+          val *= invAlpha;
+        }
+
         if (edgeBlend > 0) {
           let diagVal;
           if (antiFlat) {
-            // Flat contour runs along anti-diagonal (p10 - p01); perpendicular u = fx + fy in [0.5, 1.5]
             const mid = 0.5 * (c10 + c01);
             const u = fx + fy;
             diagVal =
               u < 1 ? c00 + (mid - c00) * u : mid + (c11 - mid) * (u - 1);
           } else {
-            // Flat contour runs along main diagonal (p00 - p11); perpendicular v = fx - fy + 1 in [0.5, 1.5]
             const mid = 0.5 * (c00 + c11);
             const v = fx - fy + 1;
             diagVal =
@@ -463,24 +519,37 @@ export function upscaleEdgeDirected2x(rgba, width, height, denoise = 25) {
           val = val + (diagVal - val) * edgeBlend;
         }
 
-        const localMin = Math.min(c00, c10, c01, c11);
-        const localMax = Math.max(c00, c10, c01, c11);
+        // Clamp strictly against visible (alpha > 0) 2x2 source pixels so A=0 RGB
+        // can never widen the clamp range or pull edges toward white/black.
+        let localMin = 255;
+        let localMax = 0;
+        if (allOpaque) {
+          localMin = Math.min(c00, c10, c01, c11);
+          localMax = Math.max(c00, c10, c01, c11);
+        } else {
+          if (a00 > 0) {
+            if (c00 < localMin) localMin = c00;
+            if (c00 > localMax) localMax = c00;
+          }
+          if (a10 > 0) {
+            if (c10 < localMin) localMin = c10;
+            if (c10 > localMax) localMax = c10;
+          }
+          if (a01 > 0) {
+            if (c01 < localMin) localMin = c01;
+            if (c01 > localMax) localMax = c01;
+          }
+          if (a11 > 0) {
+            if (c11 < localMin) localMin = c11;
+            if (c11 > localMax) localMax = c11;
+          }
+          if (localMin > localMax) {
+            localMin = 0;
+            localMax = 255;
+          }
+        }
         stage2[di + c] = Math.round(clamp(val, localMin, localMax));
       }
-
-      // Alpha channel: Catmull-Rom clamped to local 2x2 alpha extrema
-      const a00 = src[p00 + 3];
-      const a10 = src[p10 + 3];
-      const a01 = src[p01 + 3];
-      const a11 = src[p11 + 3];
-      const aVal =
-        horiz[hi0 + 3] * w0 +
-        horiz[hi1 + 3] * w1 +
-        horiz[hi2 + 3] * w2 +
-        horiz[hi3 + 3] * w3;
-      const aMin = Math.min(a00, a10, a01, a11);
-      const aMax = Math.max(a00, a10, a01, a11);
-      stage2[di + 3] = Math.round(clamp(aVal, aMin, aMax));
     }
   }
 
@@ -507,7 +576,7 @@ export function upscaleEdgeDirected2x(rgba, width, height, denoise = 25) {
 
     for (let ox = 0; ox < outW; ox++) {
       const di = (row0 + ox) * 4;
-      if (stage2[di + 3] === 0) continue;
+      if (stage2[di + 3] < 245) continue;
 
       const oddX = ox & 1;
       const ix = (ox >> 1) - (oddX ? 0 : 1);

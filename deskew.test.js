@@ -243,3 +243,56 @@ test("applyDeskewCanvas allocates rotated bounding box with high-quality smoothi
   assert.ok(Math.abs(ops[1][1] - rad) < 1e-12);
   assert.deepEqual(ops[2], ["drawImage", src, -100, -50]);
 });
+
+test("estimateDeskewAngle locks onto primary part when small detached O-rings exist and skips equal multi-part kits", () => {
+  const w = 200;
+  const h = 200;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  const rad = (14 * Math.PI) / 180;
+  const c = Math.cos(rad);
+  const s = Math.sin(rad);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const dx = x - 90;
+      const dy = y - 100;
+      const rx = dx * c + dy * s;
+      const ry = -dx * s + dy * c;
+      const inBar = Math.abs(rx) <= 55 && Math.abs(ry) <= 10;
+      const inRing1 = Math.hypot(x - 165, y - 40) <= 9;
+      const inRing2 = Math.hypot(x - 170, y - 62) <= 9;
+      if (inBar || inRing1 || inRing2) {
+        const i = (y * w + x) * 4;
+        rgba[i] = rgba[i + 1] = rgba[i + 2] = 80;
+        rgba[i + 3] = 255;
+      }
+    }
+  }
+  const withAccessories = estimateDeskewAngle(rgba, w, h, {
+    enabled: true,
+    maxAngle: 25,
+  });
+  assert.equal(withAccessories.reason, "ok");
+  assert.ok(
+    Math.abs(withAccessories.angle - -14) <= 1.0,
+    `expected primary bar deskew near -14°, got ${withAccessories.angle}°`,
+  );
+
+  // Three equal-sized detached parts laid out horizontally -> skip deskew safely
+  const kit = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const inPart =
+        (x >= 20 && x <= 55 && y >= 70 && y <= 130) ||
+        (x >= 80 && x <= 115 && y >= 70 && y <= 130) ||
+        (x >= 140 && x <= 175 && y >= 70 && y <= 130);
+      if (inPart) {
+        const i = (y * w + x) * 4;
+        kit[i] = kit[i + 1] = kit[i + 2] = 90;
+        kit[i + 3] = 255;
+      }
+    }
+  }
+  const kitRes = estimateDeskewAngle(kit, w, h, { enabled: true });
+  assert.equal(kitRes.reason, "multi-part");
+  assert.equal(kitRes.angle, 0);
+});

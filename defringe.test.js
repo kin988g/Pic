@@ -273,3 +273,32 @@ test("unmixForeground is symmetric across scan order and infers background when 
   assert.deepEqual(Array.from(rgba.slice(8, 12)), [...F, 255]);
   assert.deepEqual(Array.from(rgba.slice(16, 20)), [0, 0, 0, 0]);
 });
+
+test("multi-pass foreground propagation and unbiased background unmixing clean wide 4px soft white halos", () => {
+  const w = 16;
+  const h = 5;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  const alphas = [
+    0, 0, 18, 60, 140, 210, 244, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  ];
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const a = alphas[x];
+      const af = a / 255;
+      const i = (y * w + x) * 4;
+      rgba[i] = Math.round(af * 26 + (1 - af) * 255);
+      rgba[i + 1] = Math.round(af * 28 + (1 - af) * 255);
+      rgba[i + 2] = Math.round(af * 32 + (1 - af) * 255);
+      rgba[i + 3] = a;
+    }
+  }
+  applyDefringe(rgba, w, h, 0.8);
+  const row = 2;
+  for (const x of [2, 3, 4, 5]) {
+    const i = (row * w + x) * 4;
+    assert.ok(
+      rgba[i] - 26 <= 20,
+      `expected 4px soft fringe at x=${x} (origA=${alphas[x]}) cleaned to <=46, got R=${rgba[i]}`,
+    );
+  }
+});

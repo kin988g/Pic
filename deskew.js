@@ -3,6 +3,7 @@ const ALPHA_THRESHOLD = 32;
 const MIN_EFFECTIVE_PIXELS = 16;
 const MIN_ELONGATION = 1.35;
 const MIN_ROTATION_DEG = 0.8;
+const PRIMARY_COMPONENT_SHARE = 0.55;
 
 const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
 
@@ -25,6 +26,63 @@ function wrap90(deg) {
   return a;
 }
 
+// 8-connected component analysis on the downsampled foreground grid so small
+// detached accessories (O-rings, screws) never skew the main part's principal
+// axis, and balanced multi-part kit layouts are skipped safely.
+function isolatePrimaryComponent(weights, gw, gh) {
+  const n = gw * gh;
+  const labels = new Int32Array(n);
+  const queue = new Int32Array(n);
+  let nextLabel = 0;
+  let totalWeight = 0;
+  let bestLabel = 0;
+  let bestWeight = 0;
+
+  for (let i = 0; i < n; i++) {
+    if (weights[i] <= 0 || labels[i] !== 0) continue;
+    nextLabel++;
+    let head = 0;
+    let tail = 0;
+    labels[i] = nextLabel;
+    queue[tail++] = i;
+    let compWeight = 0;
+
+    while (head < tail) {
+      const p = queue[head++];
+      compWeight += weights[p];
+      const x = p % gw;
+      const y = (p - x) / gw;
+      const y0 = y > 0 ? y - 1 : 0;
+      const y1 = y + 1 < gh ? y + 1 : gh - 1;
+      const x0 = x > 0 ? x - 1 : 0;
+      const x1 = x + 1 < gw ? x + 1 : gw - 1;
+      for (let ny = y0; ny <= y1; ny++) {
+        const row = ny * gw;
+        for (let nx = x0; nx <= x1; nx++) {
+          const q = row + nx;
+          if (weights[q] > 0 && labels[q] === 0) {
+            labels[q] = nextLabel;
+            queue[tail++] = q;
+          }
+        }
+      }
+    }
+
+    totalWeight += compWeight;
+    if (compWeight > bestWeight) {
+      bestWeight = compWeight;
+      bestLabel = nextLabel;
+    }
+  }
+
+  return {
+    labels,
+    bestLabel,
+    componentCount: nextLabel,
+    primaryShare: totalWeight > 0 ? bestWeight / totalWeight : 0,
+  };
+}
+
 export function estimateDeskewAngle(rgba, width, height, options = {}) {
   const cfg = normalizeDeskew(options);
   if (
@@ -38,21 +96,51 @@ export function estimateDeskewAngle(rgba, width, height, options = {}) {
     return { angle: 0, confidence: 0, reason: "isotropic" };
   }
 
-  const step = Math.max(1, Math.floor(Math.max(width, height) / 320));
+  const step = Math.max(1, Math.floor(Math.max(width, height) / 240));
+  const gw = Math.ceil(width / step);
+  const gh = Math.ceil(height / step);
+  const weights = new Float32Array(gw * gh);
+  let totalCount = 0;
+
+  for (let gy = 0; gy < gh; gy++) {
+    const y = gy * step;
+    const row = y * width;
+    const gRow = gy * gw;
+    for (let gx = 0; gx < gw; gx++) {
+      const x = gx * step;
+      const a = rgba[(row + x) * 4 + 3];
+      if (a < ALPHA_THRESHOLD) continue;
+      weights[gRow + gx] = a / 255;
+      totalCount++;
+    }
+  }
+
+  if (totalCount < MIN_EFFECTIVE_PIXELS) {
+    return { angle: 0, confidence: 0, reason: "isotropic" };
+  }
+
+  const { labels, bestLabel, componentCount, primaryShare } =
+    isolatePrimaryComponent(weights, gw, gh);
+
+  if (componentCount > 1 && primaryShare < PRIMARY_COMPONENT_SHARE) {
+    return { angle: 0, confidence: 0, reason: "multi-part" };
+  }
+
   let count = 0;
   let wSum = 0;
   let sumX = 0;
   let sumY = 0;
 
-  for (let y = 0; y < height; y += step) {
-    const row = y * width;
-    for (let x = 0; x < width; x += step) {
-      const a = rgba[(row + x) * 4 + 3];
-      if (a < ALPHA_THRESHOLD) continue;
-      const w = a / 255;
+  for (let gy = 0; gy < gh; gy++) {
+    const gRow = gy * gw;
+    const y = gy * step;
+    for (let gx = 0; gx < gw; gx++) {
+      const idx = gRow + gx;
+      if (labels[idx] !== bestLabel) continue;
+      const w = weights[idx];
       count++;
       wSum += w;
-      sumX += x * w;
+      sumX += gx * step * w;
       sumY += y * w;
     }
   }
@@ -67,14 +155,14 @@ export function estimateDeskewAngle(rgba, width, height, options = {}) {
   let mu02 = 0;
   let mu11 = 0;
 
-  for (let y = 0; y < height; y += step) {
-    const row = y * width;
-    const dy = y - cy;
-    for (let x = 0; x < width; x += step) {
-      const a = rgba[(row + x) * 4 + 3];
-      if (a < ALPHA_THRESHOLD) continue;
-      const w = a / 255;
-      const dx = x - cx;
+  for (let gy = 0; gy < gh; gy++) {
+    const gRow = gy * gw;
+    const dy = gy * step - cy;
+    for (let gx = 0; gx < gw; gx++) {
+      const idx = gRow + gx;
+      if (labels[idx] !== bestLabel) continue;
+      const w = weights[idx];
+      const dx = gx * step - cx;
       mu20 += w * dx * dx;
       mu02 += w * dy * dy;
       mu11 += w * dx * dy;
@@ -119,7 +207,9 @@ export function estimateDeskewAngle(rgba, width, height, options = {}) {
           ? deltaH
           : deltaV;
 
-  const confidence = Number(clamp((elongation - MIN_ELONGATION) / 2.65, 0.1, 1).toFixed(3));
+  const confidence = Number(
+    clamp((elongation - MIN_ELONGATION) / 2.65, 0.1, 1).toFixed(3),
+  );
   const roundedElongation = Number(elongation.toFixed(3));
 
   if (Math.abs(delta) < MIN_ROTATION_DEG) {
@@ -187,7 +277,7 @@ export function setupDeskew(container, onChange) {
         <option value="vertical">垂直拉直</option>
       </select></label>
       <label>最大纠偏角<input type="range" aria-label="最大允许纠偏角度" data-deskew="maxAngle" min="5" max="45" step="1"><output style="min-width:3em;text-align:right;font-variant-numeric:tabular-nums"></output></label>
-      <small>基于零件主轴惯性矩自动摆正，正方/圆形零件与大角度斜拍构图会自动跳过。</small>
+      <small>基于主零件主轴惯性矩自动摆正，正方/圆形件、多件均等套装与大角度斜拍构图会自动跳过。</small>
     </div>`;
 
   const enabled = container.querySelector('[data-deskew="enabled"]');

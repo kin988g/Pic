@@ -328,3 +328,34 @@ test("enhance integrates clarity and sharpen end-to-end and handles large images
   // Alpha inside subject stays 255
   assert.equal(data[(256 * w + 256) * 4 + 3], 255);
 });
+
+test("applyClarityAndSharpen preserves saturated hue and avoids dark halo crush at high-contrast hard edges", () => {
+  const w = 64;
+  const h = 64;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      if (x < 32) {
+        rgba[i] = rgba[i + 1] = rgba[i + 2] = 20;
+        rgba[i + 3] = 255;
+      } else {
+        rgba[i] = 250;
+        rgba[i + 1] = 71;
+        rgba[i + 2] = 60;
+        rgba[i + 3] = 255;
+      }
+    }
+  }
+  applyClarityAndSharpen(rgba, w, h, 70, 70);
+  const edgeRedG = rgba[(32 * w + 32) * 4 + 1];
+  const edgeDarkR = rgba[(32 * w + 31) * 4];
+  assert.ok(
+    edgeRedG - 71 <= 8,
+    `expected hue-preserving highlight lift on coral red (G drift <= 8), got G=${edgeRedG}`,
+  );
+  assert.ok(
+    edgeDarkR >= 5,
+    `expected anti-halo dark boundary preserved above dead black, got R=${edgeDarkR}`,
+  );
+});

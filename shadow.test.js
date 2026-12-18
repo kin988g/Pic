@@ -507,3 +507,53 @@ test("drawShadow in ground mode validates transparent border and skips opaque fr
     else globalThis.document = prevDoc;
   }
 });
+
+test("drawGroundShadow attenuates Contact AO per column by true ground contact gap on tilted bases", () => {
+  // 100x100 tilted bar: right end touches y=99, left end floats at y=87 (gap=12 > tol=10)
+  const maskRgba = makeRgba(100, 100, (x, y) => {
+    if (x < 10 || x > 89) return 0;
+    const t = (x - 10) / 79;
+    const bot = Math.round(87 + t * 12);
+    return y >= 10 && y <= bot ? 255 : 0;
+  });
+  const fp = analyzeFootprint(maskRgba, 100, 100);
+  const maskCanvas = createMockCanvas();
+  maskCanvas.width = 100;
+  maskCanvas.height = 100;
+
+  let writtenContactData = null;
+  let createdIdx = 0;
+  const makeCanvas = () => {
+    const idx = createdIdx++;
+    const c = createMockCanvas();
+    if (idx === 1) {
+      // Instrument contactCanvas getImageData/putImageData with opaque black band
+      c.ctx.getImageData = (_x, _y, w, h) => ({
+        data: makeRgba(w, h, () => 255),
+      });
+      c.ctx.putImageData = (img) => {
+        writtenContactData = new Uint8ClampedArray(img.data);
+      };
+    }
+    return c;
+  };
+
+  const ctx = createMockContext(1024, 1024);
+  drawGroundShadow(
+    ctx,
+    maskCanvas,
+    [212, 212, 600, 600],
+    fp,
+    { enabled: true, mode: "ground", opacity: 40, softness: 45, offset: 14, elevation: 20 },
+    makeCanvas,
+  );
+
+  assert.ok(writtenContactData, "expected per-column Contact AO attenuation pass");
+  // Column x=89 (gap=0, touching ground) stays opaque 255; x=10 (gap=12, elevated) strongly attenuated (<30); x=2 (empty) -> 0
+  const groundedA = writtenContactData[89 * 4 + 3];
+  const elevatedA = writtenContactData[10 * 4 + 3];
+  const emptyA = writtenContactData[2 * 4 + 3];
+  assert.equal(groundedA, 255);
+  assert.ok(elevatedA < 30, `expected elevated column attenuated (<30), got ${elevatedA}`);
+  assert.equal(emptyA, 0);
+});
