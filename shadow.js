@@ -28,22 +28,28 @@ export function normalizeShadow(settings) {
 }
 
 export function setupShadow(container, onChange) {
-  container.innerHTML = `<label><input type="checkbox">接触阴影</label>
-    <div hidden style="display:grid;gap:10px">
-    <label>阴影类型<select aria-label="阴影类型" data-shadow-mode>
-      <option value="flat">平铺软影（俯拍配件）</option>
-      <option value="ground">立式接地影（棚拍立体件）</option>
-    </select></label>
-    ${controls
-      .map(
-        ([key, label, min, max]) =>
-          `<label${key === "elevation" ? " data-shadow-ground" : ""}>${label}<input type="range" aria-label="阴影${label}" data-shadow="${key}" min="${min}" max="${max}"><output style="min-width:3em;text-align:right"></output></label>`,
-      )
-      .join("")}
-    <small></small>
-    </div>`;
+  container.innerHTML = `<details class="panel-group">
+    <summary>接触阴影 <small data-shadow-badge>未启用</small></summary>
+    <div class="panel-body">
+      <label><input type="checkbox">启用阴影</label>
+      <div hidden class="panel-sub">
+        <label>类型<select aria-label="阴影类型" data-shadow-mode>
+          <option value="flat">平铺软影</option>
+          <option value="ground">立式接地影</option>
+        </select></label>
+        ${controls
+          .map(
+            ([key, label, min, max]) =>
+              `<label class="slider-row"${key === "elevation" ? " data-shadow-ground" : ""}><span>${label}</span><input type="range" aria-label="阴影${label}" data-shadow="${key}" min="${min}" max="${max}"><output></output></label>`,
+          )
+          .join("")}
+        <small></small>
+      </div>
+    </div>
+  </details>`;
+  const badge = container.querySelector("[data-shadow-badge]");
   const enabled = container.querySelector('input[type="checkbox"]');
-  const panel = container.querySelector("div");
+  const panel = container.querySelector(".panel-sub");
   const modeSelect = panel.querySelector("[data-shadow-mode]");
   const groundOnly = [...panel.querySelectorAll("[data-shadow-ground]")];
   const sliders = [...panel.querySelectorAll('input[type="range"]')];
@@ -65,6 +71,13 @@ export function setupShadow(container, onChange) {
       el.nextElementSibling.value =
         el.value + (el.dataset.shadow === "opacity" ? "%" : "");
     hint.textContent = isGround ? modeHints.ground : modeHints.flat;
+    if (badge) {
+      badge.textContent = !enabled.checked
+        ? "未启用"
+        : isGround
+          ? "立式接地"
+          : "平铺软影";
+    }
   }
   function set(settings) {
     const data = normalizeShadow(settings);

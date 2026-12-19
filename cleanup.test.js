@@ -5,6 +5,8 @@ import {
   normalizeCleanup,
   activeCleanup,
   cleanupSignature,
+  splitCleanupRegions,
+  needsCleanupAlpha,
   applyCleanupFill,
   applyCleanupAlpha,
   parseWhitelist,
@@ -244,4 +246,120 @@ test("normalizeCleanup sanitizes inpaintMode, preserves legacy fast default, and
   };
   assert.equal(applyCleanupAlpha(ctx, 1000, 1000, smart), true);
   assert.deepEqual(cleared, [[0, 0, 1000, 100]]);
+});
+
+test("region fill modes ('bg', 'color', 'inpaint') partition cleanly, clear to background in smart mode, and support canvas-bg in keep mode", () => {
+  const cfg = normalizeCleanup({
+    inpaintMode: "smart",
+    regions: [
+      { x: 0.1, y: 0.1, w: 0.2, h: 0.1, fill: "bg", label: "背景消除区" },
+      { x: 0.4, y: 0.1, w: 0.2, h: 0.1, fill: "bg", bgColor: "canvas", label: "画布背景区" },
+      { x: 0.1, y: 0.4, w: 0.2, h: 0.1, fill: "color", bgColor: "#EFF1F5", label: "纯色覆盖" },
+      { x: 0.5, y: 0.5, w: 0.2, h: 0.1, fill: "inpaint", label: "AI修复区" },
+      { x: 0.7, y: 0.7, w: 0.1, h: 0.1, fill: "bogus", bgColor: "not-a-color" },
+    ],
+  });
+
+  // Sanitization checks
+  assert.equal(cfg.regions[0].fill, "bg");
+  assert.equal(cfg.regions[0].bgColor, "");
+  assert.equal(cfg.regions[1].fill, "bg");
+  assert.equal(cfg.regions[1].bgColor, "canvas");
+  assert.equal(cfg.regions[2].fill, "color");
+  assert.equal(cfg.regions[2].bgColor, "#eff1f5");
+  assert.equal(cfg.regions[3].fill, "inpaint");
+  assert.equal(cfg.regions[4].fill, "auto");
+  assert.equal(cfg.regions[4].bgColor, "");
+
+  // Partitioning: 'bg' and 'color' bypass AI inpaint; 'inpaint' + legacy 'auto' under smart go to AI inpaint
+  const { bgRegions, inpaintRegions } = splitCleanupRegions(cfg);
+  assert.equal(bgRegions.length, 3);
+  assert.equal(inpaintRegions.length, 2);
+  assert.deepEqual(
+    bgRegions.map((r) => r.fill),
+    ["bg", "bg", "color"],
+  );
+  assert.deepEqual(
+    inpaintRegions.map((r) => r.fill),
+    ["inpaint", "auto"],
+  );
+
+  // Signature changes when fill or bgColor changes
+  const sigA = cleanupSignature({
+    regions: [{ x: 0.1, y: 0.1, w: 0.2, h: 0.1, fill: "bg" }],
+  });
+  const sigB = cleanupSignature({
+    regions: [{ x: 0.1, y: 0.1, w: 0.2, h: 0.1, fill: "bg", bgColor: "canvas" }],
+  });
+  const sigC = cleanupSignature({
+    regions: [{ x: 0.1, y: 0.1, w: 0.2, h: 0.1, fill: "color", bgColor: "#ffffff" }],
+  });
+  assert.notEqual(sigA, sigB);
+  assert.notEqual(sigA, sigC);
+  assert.notEqual(sigB, sigC);
+
+  // Cutout mode alpha clearing: clears BOTH 'bg' regions even when inpaintMode === 'smart',
+  // while preserving 'color', 'inpaint', and 'auto' (smart) regions.
+  assert.equal(needsCleanupAlpha(cfg, "ai"), true);
+  const clearedAi = [];
+  assert.equal(
+    applyCleanupAlpha(
+      { clearRect: (...args) => clearedAi.push(args) },
+      1000,
+      1000,
+      cfg,
+    ),
+    true,
+  );
+  assert.equal(clearedAi.length, 2);
+  assert.deepEqual(clearedAi[0], [98, 98, 204, 104]);
+  assert.deepEqual(clearedAi[1], [398, 98, 204, 104]);
+
+  // Keep mode alpha clearing: clears ONLY bg+canvas region so canvas background shows through
+  assert.equal(needsCleanupAlpha(cfg, "keep"), true);
+  const clearedKeep = [];
+  assert.equal(
+    applyCleanupAlpha(
+      { clearRect: (...args) => clearedKeep.push(args) },
+      1000,
+      1000,
+      cfg,
+      { keepMode: true },
+    ),
+    true,
+  );
+  assert.deepEqual(clearedKeep, [[398, 98, 204, 104]]);
+
+  // Keep mode with only surrounding-bg region does not punch transparent holes
+  const keepSurrounding = normalizeCleanup({
+    regions: [{ x: 0.1, y: 0.1, w: 0.2, h: 0.1, fill: "bg" }],
+  });
+  assert.equal(needsCleanupAlpha(keepSurrounding, "keep"), false);
+  assert.equal(needsCleanupAlpha(keepSurrounding, "ai"), true);
+
+  // applyCleanupFill honors explicit hex color and canvasBg
+  const fillCalls = [];
+  const fillCtx = {
+    fillStyle: "",
+    save() {},
+    restore() {},
+    fillRect(x, y, rw, rh) {
+      fillCalls.push({ style: this.fillStyle, rect: [x, y, rw, rh] });
+    },
+  };
+  applyCleanupFill(
+    fillCtx,
+    1000,
+    1000,
+    {
+      regions: [
+        { x: 0.1, y: 0.1, w: 0.2, h: 0.1, fill: "color", bgColor: "#123456" },
+        { x: 0.4, y: 0.1, w: 0.2, h: 0.1, fill: "bg", bgColor: "canvas" },
+      ],
+    },
+    { canvasBg: "#eff1f5" },
+  );
+  assert.equal(fillCalls.length, 2);
+  assert.equal(fillCalls[0].style, "#123456");
+  assert.equal(fillCalls[1].style, "#eff1f5");
 });

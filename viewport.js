@@ -117,6 +117,7 @@ export function setupHistory(capture, apply, refresh) {
   document.addEventListener("keydown", (e) => {
     if (
       $("welcome")?.hidden === false ||
+      document.body.classList.contains("is-processing") ||
       document.querySelector("dialog[open]") ||
       e.target.matches("input,textarea,select,[contenteditable]")
     )

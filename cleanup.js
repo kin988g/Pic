@@ -1,4 +1,5 @@
 import { repairGradient } from "./repair.js";
+import { drawBackground } from "./templates.js";
 import {
   loadInpaintModel,
   getInpaintModelInfo,
@@ -13,6 +14,20 @@ import {
 const clamp = (n, min = 0, max = 1) => Math.max(min, Math.min(max, n));
 const num = (v, fallback, min, max) =>
   Number.isFinite(v) ? clamp(v, min, max) : fallback;
+const REGION_FILLS = new Set(["auto", "bg", "color", "inpaint"]);
+const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
+
+function normalizeFill(value) {
+  return REGION_FILLS.has(value) ? value : "auto";
+}
+
+function normalizeBgColor(value, fill) {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  if (fill === "bg" && trimmed === "canvas") return "canvas";
+  if (HEX_COLOR_RE.test(trimmed)) return trimmed.toLowerCase();
+  return "";
+}
 
 export const defaultCleanup = () => ({
   crop: { top: 0, bottom: 0, left: 0, right: 0 },
@@ -96,13 +111,18 @@ export function normalizeCleanup(value) {
           const y = num(r.y, 0, 0, 0.99);
           const w = num(r.w, 0.1, 0.005, Number((1 - x).toFixed(6)));
           const h = num(r.h, 0.05, 0.005, Number((1 - y).toFixed(6)));
+          const fill = normalizeFill(r.fill);
+          const bgColor = normalizeBgColor(r.bgColor, fill);
           return {
             x,
             y,
             w,
             h,
             enabled: r.enabled !== false,
-            source: r.source === "ocr" ? "ocr" : "box",
+            source:
+              r.source === "ocr" || r.source === "ai" ? r.source : "box",
+            fill,
+            bgColor,
             label:
               typeof r.label === "string"
                 ? r.label.trim().slice(0, 80)
@@ -123,6 +143,21 @@ export function normalizeCleanup(value) {
     whitelist,
     inpaintMode,
   };
+}
+
+export function splitCleanupRegions(value) {
+  const c = normalizeCleanup(value);
+  const bgRegions = [];
+  const inpaintRegions = [];
+  for (const r of c.regions) {
+    if (!r.enabled) continue;
+    if (r.fill === "inpaint" || (r.fill === "auto" && c.inpaintMode === "smart")) {
+      inpaintRegions.push(r);
+    } else {
+      bgRegions.push(r);
+    }
+  }
+  return { bgRegions, inpaintRegions };
 }
 
 export function mergeAutoRegions(cleanup, autoRegions) {
@@ -159,12 +194,16 @@ export function cleanupSignature(value) {
   if (!activeCleanup(c)) return "";
   const active = c.regions
     .filter((r) => r.enabled)
-    .map((r) =>
-      [
+    .map((r) => {
+      const parts = [
         ...[r.x, r.y, r.w, r.h].map((v) => Math.round(v * 10000)),
         r.source === "ocr" ? 1 : 0,
-      ].join(","),
-    )
+      ];
+      if (r.fill !== "auto" || r.bgColor) {
+        parts.push(r.fill, r.bgColor);
+      }
+      return parts.join(",");
+    })
     .join(";");
   const crop = [c.crop.top, c.crop.bottom, c.crop.left, c.crop.right]
     .map((v) => Math.round(v * 10000))
@@ -180,11 +219,22 @@ function cropRects(c, w, h) {
   const bottom = Math.round(c.crop.bottom * h);
   const left = Math.round(c.crop.left * w);
   const right = Math.round(c.crop.right * w);
-  if (top > 0) rects.push([0, 0, w, top, false]);
-  if (bottom > 0) rects.push([0, h - bottom, w, bottom, false]);
-  if (left > 0) rects.push([0, 0, left, h, false]);
-  if (right > 0) rects.push([w - right, 0, right, h, false]);
+  if (top > 0) rects.push([0, 0, w, top, false, "crop", ""]);
+  if (bottom > 0) rects.push([0, h - bottom, w, bottom, false, "crop", ""]);
+  if (left > 0) rects.push([0, 0, left, h, false, "crop", ""]);
+  if (right > 0) rects.push([w - right, 0, right, h, false, "crop", ""]);
   return rects;
+}
+
+function toPixelRect(r, w, h) {
+  const padX = r.source === "ocr" ? Math.max(3, Math.round(r.h * h * 0.14)) : 2;
+  const padY = r.source === "ocr" ? Math.max(3, Math.round(r.h * h * 0.14)) : 2;
+  const x = Math.max(0, Math.floor(r.x * w) - padX);
+  const y = Math.max(0, Math.floor(r.y * h) - padY);
+  const rw = Math.min(w, Math.round((r.x + r.w) * w) + padX) - x;
+  const rh = Math.min(h, Math.round((r.y + r.h) * h) + padY) - y;
+  if (rw <= 0 || rh <= 0) return null;
+  return [x, y, rw, rh, true, r.fill, r.bgColor];
 }
 
 function regionRects(cleanup, w, h) {
@@ -192,13 +242,8 @@ function regionRects(cleanup, w, h) {
   const rects = cropRects(c, w, h);
   for (const r of c.regions) {
     if (!r.enabled) continue;
-    const padX = r.source === "ocr" ? Math.max(3, Math.round(r.h * h * 0.14)) : 2;
-    const padY = r.source === "ocr" ? Math.max(3, Math.round(r.h * h * 0.14)) : 2;
-    const x = Math.max(0, Math.floor(r.x * w) - padX);
-    const y = Math.max(0, Math.floor(r.y * h) - padY);
-    const rw = Math.min(w, Math.round((r.x + r.w) * w) + padX) - x;
-    const rh = Math.min(h, Math.round((r.y + r.h) * h) + padY) - y;
-    if (rw > 0 && rh > 0) rects.push([x, y, rw, rh, true]);
+    const rect = toPixelRect(r, w, h);
+    if (rect) rects.push(rect);
   }
   return rects;
 }
@@ -207,27 +252,28 @@ function sampleBorderColor(ctx, x, y, rw, rh, w, h) {
   const rs = [],
     gs = [],
     bs = [];
-  const add = (px, py) => {
-    const d = ctx.getImageData(px, py, 1, 1).data;
-    if (d[3] < 20) return;
-    rs.push(d[0]);
-    gs.push(d[1]);
-    bs.push(d[2]);
+  const sampleStrip = (sx, sy, sw, sh, step) => {
+    if (sw <= 0 || sh <= 0) return;
+    const data = ctx.getImageData(sx, sy, sw, sh).data;
+    const total = sw * sh;
+    for (let idx = 0; idx < total; idx += step) {
+      const o = idx * 4;
+      if (data[o + 3] < 20) continue;
+      rs.push(data[o]);
+      gs.push(data[o + 1]);
+      bs.push(data[o + 2]);
+    }
   };
-  const stepX = Math.max(1, Math.floor(rw / 12));
-  const stepY = Math.max(1, Math.floor(rh / 12));
+  const stepX = Math.max(1, Math.floor(rw / 24));
+  const stepY = Math.max(1, Math.floor(rh / 24));
   const topY = Math.max(0, y - 2);
   const botY = Math.min(h - 1, y + rh + 1);
   const leftX = Math.max(0, x - 2);
   const rightX = Math.min(w - 1, x + rw + 1);
-  for (let px = x; px < x + rw; px += stepX) {
-    if (y > 1) add(px, topY);
-    if (y + rh < h - 1) add(px, botY);
-  }
-  for (let py = y; py < y + rh; py += stepY) {
-    if (x > 1) add(leftX, py);
-    if (x + rw < w - 1) add(rightX, py);
-  }
+  if (y > 1) sampleStrip(x, topY, rw, 1, stepX);
+  if (y + rh < h - 1) sampleStrip(x, botY, rw, 1, stepX);
+  if (x > 1) sampleStrip(leftX, y, 1, rh, stepY);
+  if (x + rw < w - 1) sampleStrip(rightX, y, 1, rh, stepY);
   if (!rs.length) return "#ffffff";
   const mid = (arr) => arr.sort((a, b) => a - b)[Math.floor(arr.length / 2)];
   return `rgb(${mid(rs)},${mid(gs)},${mid(bs)})`;
@@ -235,7 +281,7 @@ function sampleBorderColor(ctx, x, y, rw, rh, w, h) {
 
 // Step 1A (Pre-cutout): Neutralize extra info on a copy of the original image so
 // AI cutout models and flood-fill background removal never treat old text/logos as foreground.
-export function cleanOriginal(source, cleanup) {
+export function cleanOriginal(source, cleanup, options = {}) {
   const c = normalizeCleanup(cleanup);
   const w = source.naturalWidth || source.width;
   const h = source.naturalHeight || source.height;
@@ -245,21 +291,34 @@ export function cleanOriginal(source, cleanup) {
   out.height = h;
   const ctx = out.getContext("2d", { willReadFrequently: true });
   ctx.drawImage(source, 0, 0, w, h);
-  applyCleanupFill(ctx, w, h, c);
+  applyCleanupFill(ctx, w, h, c, options);
   return out;
 }
 
-export function applyCleanupFill(ctx, w, h, cleanup) {
+export function applyCleanupFill(ctx, w, h, cleanup, options = {}) {
   const rects = regionRects(cleanup, w, h);
   if (!rects.length) return false;
-  for (const [x, y, rw, rh, tryGradient] of rects) {
+  const canvasBg =
+    typeof options.canvasBg === "string" && HEX_COLOR_RE.test(options.canvasBg)
+      ? options.canvasBg
+      : "";
+  for (const [x, y, rw, rh, tryGradient, fill, bgColor] of rects) {
     ctx.save();
     try {
+      if (fill === "color" && HEX_COLOR_RE.test(bgColor)) {
+        ctx.fillStyle = bgColor;
+        ctx.fillRect(x, y, rw, rh);
+        continue;
+      }
+      if (fill === "bg" && bgColor === "canvas" && canvasBg) {
+        ctx.fillStyle = canvasBg;
+        ctx.fillRect(x, y, rw, rh);
+        continue;
+      }
       const repaired =
         tryGradient &&
-        w === h &&
         typeof ctx.getImageData === "function" &&
-        repairGradient(ctx, x, y, rw, rh, w);
+        repairGradient(ctx, x, y, rw, rh, w, h);
       if (!repaired) {
         ctx.fillStyle =
           typeof ctx.getImageData === "function"
@@ -274,82 +333,301 @@ export function applyCleanupFill(ctx, w, h, cleanup) {
   return true;
 }
 
-// Step 1B (Post-cutout / Pre-trim): Force alpha = 0 across all cropped/masked areas
-// so no residual text strokes, table borders, or watermark halos survive into centering/shadow.
-// In "smart" inpaint mode, masked regions have been seamlessly reconstructed in-place
-// (e.g. text over the product body), so only cropped borders are cleared to transparent.
-export function applyCleanupAlpha(ctx, w, h, cleanup) {
+function alphaClearRects(cleanup, w, h, { keepMode = false } = {}) {
   const c = normalizeCleanup(cleanup);
-  const rects =
-    c.inpaintMode === "smart" ? cropRects(c, w, h) : regionRects(c, w, h);
+  if (keepMode) {
+    const rects = [];
+    for (const r of c.regions) {
+      if (!r.enabled) continue;
+      if (r.fill === "bg" && r.bgColor === "canvas") {
+        const rect = toPixelRect(r, w, h);
+        if (rect) rects.push(rect);
+      }
+    }
+    return rects;
+  }
+  const rects = cropRects(c, w, h);
+  for (const r of c.regions) {
+    if (!r.enabled) continue;
+    const clearToBg =
+      r.fill === "bg" || (r.fill === "auto" && c.inpaintMode !== "smart");
+    if (!clearToBg) continue;
+    const rect = toPixelRect(r, w, h);
+    if (rect) rects.push(rect);
+  }
+  return rects;
+}
+
+export function needsCleanupAlpha(cleanup, mode = "ai") {
+  const c = normalizeCleanup(cleanup);
+  if (!activeCleanup(c)) return false;
+  if (mode === "keep") {
+    return c.regions.some(
+      (r) => r.enabled && r.fill === "bg" && r.bgColor === "canvas",
+    );
+  }
+  if (
+    c.crop.top > 0 ||
+    c.crop.bottom > 0 ||
+    c.crop.left > 0 ||
+    c.crop.right > 0
+  ) {
+    return true;
+  }
+  return c.regions.some(
+    (r) =>
+      r.enabled &&
+      (r.fill === "bg" || (r.fill === "auto" && c.inpaintMode !== "smart")),
+  );
+}
+
+// Step 1B (Post-cutout / Pre-trim): Force alpha = 0 across all cropped/background-erased areas
+// so no residual text strokes, table borders, or watermark halos survive into centering/shadow,
+// revealing the exact canvas background (solid color, radial gradient, or transparent).
+export function applyCleanupAlpha(ctx, w, h, cleanup, options = {}) {
+  const rects = alphaClearRects(cleanup, w, h, options);
   if (!rects.length) return false;
   for (const [x, y, rw, rh] of rects) ctx.clearRect(x, y, rw, rh);
   return true;
 }
 
-export async function openRegionPicker(originalImage, initialRegions) {
+function rgbToHex(r, g, b) {
+  return (
+    "#" +
+    [r, g, b].map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0")).join("")
+  );
+}
+
+function drawCheckerRect(ctx, x, y, w, h, cell = 8) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(x, y, w, h);
+  ctx.clip();
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = "#e2e6ee";
+  const x0 = Math.floor(x / cell) * cell;
+  const y0 = Math.floor(y / cell) * cell;
+  for (let py = y0; py < y + h; py += cell) {
+    for (let px = x0; px < x + w; px += cell) {
+      if (((px / cell + py / cell) & 1) === 0) {
+        ctx.fillRect(px, py, cell, cell);
+      }
+    }
+  }
+  ctx.restore();
+}
+
+export async function openRegionPicker(
+  originalImage,
+  initialRegions,
+  options = {},
+) {
+  const mode = options.mode || "ai";
+  const keepMode = mode === "keep";
+  const canvasBg = HEX_COLOR_RE.test(options.bg || "")
+    ? options.bg.toLowerCase()
+    : "#ffffff";
+  const bgStyle = options.bgStyle || "solid";
+  const transparent = options.transparent === true;
+  const defaultFill = options.defaultFill || "bg";
+
   const w = originalImage.naturalWidth || originalImage.width;
   const h = originalImage.naturalHeight || originalImage.height;
   const modal = document.createElement("dialog");
   modal.className = "cleanup-modal";
-  modal.setAttribute("aria-label", "框选多余区域");
+  modal.setAttribute("aria-label", "框选移除信息");
+  const modeOptions = [
+    `<option value="bg">${keepMode ? "融入周边背景色" : "变为背景色"}</option>`,
+    keepMode ? `<option value="canvas">变为画布背景</option>` : "",
+    `<option value="color">指定纯色覆盖</option>`,
+    `<option value="inpaint">AI 智能补全（正文压产品）</option>`,
+  ].join("");
   modal.innerHTML = `
-    <div class="cm-row">
-      <strong>框选要清除的多余信息</strong>
-      <small>在原图上按住左键拖出矩形，点击已有红框上的 × 可删除。</small>
+    <div class="cm-row cm-head">
+      <strong>框选移除多余信息</strong>
+      <label class="cm-mode">方式
+        <select data-fill-mode>${modeOptions}</select>
+      </label>
+      <span class="cm-color-wrap" data-color-wrap hidden>
+        <input type="color" data-fill-color value="${canvasBg}" aria-label="背景颜色">
+        <button type="button" data-eyedropper title="在图上点击吸取背景色">吸管取色</button>
+      </span>
+      <span style="flex:1"></span>
+      <label class="cm-check"><input type="checkbox" data-preview checked>预览移除效果</label>
+      <button type="button" data-hold-orig>按住看原图</button>
     </div>
+    <small class="cm-hint" data-hint>按住左键拖出矩形区域即可移除；点红框左上角 × 可删除，Ctrl+Z 撤销。</small>
     <div class="cm-stage"><canvas></canvas></div>
     <div class="cm-row">
       <button type="button" data-undo>撤销上一框</button>
       <button type="button" data-clear>清空全部</button>
+      <span class="cm-count" data-count></span>
       <span style="flex:1"></span>
       <button type="button" data-cancel>取消</button>
-      <button type="button" data-save class="blue">应用清理</button>
+      <button type="button" data-save class="blue">应用移除</button>
     </div>`;
+
   const canvas = modal.querySelector("canvas");
-  const maxSide = 760;
+  const fillModeSelect = modal.querySelector("[data-fill-mode]");
+  const colorWrap = modal.querySelector("[data-color-wrap]");
+  const colorInput = modal.querySelector("[data-fill-color]");
+  const eyedropperBtn = modal.querySelector("[data-eyedropper]");
+  const previewCheck = modal.querySelector("[data-preview]");
+  const holdOrigBtn = modal.querySelector("[data-hold-orig]");
+  const hintEl = modal.querySelector("[data-hint]");
+  const countEl = modal.querySelector("[data-count]");
+
+  fillModeSelect.value =
+    defaultFill === "canvas" && !keepMode ? "bg" : defaultFill;
+
+  const maxSide = 820;
   const scale = Math.min(1, maxSide / Math.max(w, h));
-  canvas.width = Math.max(1, Math.round(w * scale));
-  canvas.height = Math.max(1, Math.round(h * scale));
-  const ctx = canvas.getContext("2d");
-  let regions = structuredClone(initialRegions);
+  const cw = Math.max(1, Math.round(w * scale));
+  const ch = Math.max(1, Math.round(h * scale));
+  canvas.width = cw;
+  canvas.height = ch;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+
+  // Offscreen copy of original image for instant sampling & live preview
+  const origBuf = document.createElement("canvas");
+  origBuf.width = cw;
+  origBuf.height = ch;
+  const origCtx = origBuf.getContext("2d", { willReadFrequently: true });
+  origCtx.drawImage(originalImage, 0, 0, cw, ch);
+
+  // Offscreen canvas background preview (matches current bg + bgStyle)
+  const bgBuf = document.createElement("canvas");
+  bgBuf.width = cw;
+  bgBuf.height = ch;
+  const bgCtx = bgBuf.getContext("2d");
+  if (!transparent) {
+    const bgSide = Math.max(cw, ch);
+    bgCtx.save();
+    bgCtx.translate((cw - bgSide) / 2, (ch - bgSide) / 2);
+    drawBackground(bgCtx, bgSide, canvasBg, bgStyle);
+    bgCtx.restore();
+  }
+
+  let regions = normalizeCleanup({ regions: initialRegions }).regions;
   let drag = null;
+  let pickingColor = false;
+  let holdingOriginal = false;
   let result = null;
 
+  function syncModeUI() {
+    const m = fillModeSelect.value;
+    colorWrap.hidden = m !== "color";
+    if (m !== "color") pickingColor = false;
+    eyedropperBtn.setAttribute("aria-pressed", String(pickingColor));
+    canvas.classList.toggle("is-eyedropper", pickingColor);
+    hintEl.textContent = pickingColor
+      ? "点击图片上的任意背景位置，吸取该处背景颜色。"
+      : m === "inpaint"
+        ? "框选压在产品表面的文字/瑕疵，应用后将由 AI 智能修补纹理。"
+        : keepMode && m === "bg"
+          ? "按住左键框选区域，移除后自动融入周围背景色；若周边复杂可改选「指定纯色覆盖」。"
+          : "按住左键框选区域，移除后自动变为背景色；点框左上角 × 可删除。";
+  }
+
+  function badgeHit(x, y) {
+    for (let i = regions.length - 1; i >= 0; i--) {
+      const r = regions[i];
+      if (!r.enabled) continue;
+      const bx = r.x * cw;
+      const by = Math.max(0, r.y * ch - 18);
+      if (
+        x * cw >= bx - 2 &&
+        x * cw <= bx + 30 &&
+        y * ch >= by - 2 &&
+        y * ch <= by + 20
+      ) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
   function draw() {
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(originalImage, 0, 0, canvas.width, canvas.height);
-    regions.forEach((r, i) => {
-      if (!r.enabled) return;
-      const rx = r.x * canvas.width;
-      const ry = r.y * canvas.height;
-      const rw = r.w * canvas.width;
-      const rh = r.h * canvas.height;
-      ctx.fillStyle = "rgba(220, 38, 38, 0.22)";
-      ctx.fillRect(rx, ry, rw, rh);
-      ctx.strokeStyle = "#dc2626";
-      ctx.lineWidth = 2;
-      ctx.setLineDash([5, 3]);
-      ctx.strokeRect(rx, ry, rw, rh);
-      ctx.setLineDash([]);
-      // Small badge index
-      ctx.fillStyle = "#dc2626";
-      ctx.fillRect(rx, Math.max(0, ry - 16), 20, 16);
-      ctx.fillStyle = "#ffffff";
-      ctx.font = "bold 11px sans-serif";
-      ctx.fillText(String(i + 1), rx + 4, Math.max(12, ry - 4));
-    });
+    ctx.clearRect(0, 0, cw, ch);
+    ctx.drawImage(origBuf, 0, 0);
+
+    const showPreview = previewCheck.checked && !holdingOriginal;
+    if (showPreview) {
+      for (const r of regions) {
+        if (!r.enabled) continue;
+        if (r.fill === "inpaint") continue;
+        const rx = Math.max(0, Math.floor(r.x * cw));
+        const ry = Math.max(0, Math.floor(r.y * ch));
+        const rw = Math.min(cw, Math.round((r.x + r.w) * cw)) - rx;
+        const rh = Math.min(ch, Math.round((r.y + r.h) * ch)) - ry;
+        if (rw <= 0 || rh <= 0) continue;
+
+        if (r.fill === "color" && HEX_COLOR_RE.test(r.bgColor)) {
+          ctx.fillStyle = r.bgColor;
+          ctx.fillRect(rx, ry, rw, rh);
+        } else if (
+          (!keepMode && (r.fill === "bg" || r.fill === "auto")) ||
+          (r.fill === "bg" && r.bgColor === "canvas")
+        ) {
+          if (transparent) {
+            drawCheckerRect(ctx, rx, ry, rw, rh);
+          } else {
+            ctx.drawImage(bgBuf, rx, ry, rw, rh, rx, ry, rw, rh);
+          }
+        } else {
+          const repaired = repairGradient(ctx, rx, ry, rw, rh, cw, ch);
+          if (!repaired) {
+            ctx.fillStyle = sampleBorderColor(ctx, rx, ry, rw, rh, cw, ch);
+            ctx.fillRect(rx, ry, rw, rh);
+          }
+        }
+      }
+    }
+
+    if (!holdingOriginal) {
+      regions.forEach((r, i) => {
+        if (!r.enabled) return;
+        const rx = r.x * cw;
+        const ry = r.y * ch;
+        const rw = r.w * cw;
+        const rh = r.h * ch;
+        const isInpaint = r.fill === "inpaint";
+        const stroke = isInpaint ? "#405cf4" : "#dc2626";
+        if (!showPreview || isInpaint) {
+          ctx.fillStyle = isInpaint
+            ? "rgba(64, 92, 244, 0.22)"
+            : "rgba(220, 38, 38, 0.2)";
+          ctx.fillRect(rx, ry, rw, rh);
+        }
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = showPreview && !isInpaint ? 1.5 : 2;
+        ctx.setLineDash([5, 3]);
+        ctx.strokeRect(rx, ry, rw, rh);
+        ctx.setLineDash([]);
+        const by = Math.max(0, ry - 18);
+        ctx.fillStyle = stroke;
+        ctx.fillRect(rx, by, 28, 18);
+        ctx.fillStyle = "#ffffff";
+        ctx.font = "bold 11px sans-serif";
+        ctx.fillText(`${i + 1} ×`, rx + 4, by + 13);
+      });
+    }
+
     if (drag) {
-      const rx = Math.min(drag.x0, drag.x1) * canvas.width;
-      const ry = Math.min(drag.y0, drag.y1) * canvas.height;
-      const rw = Math.abs(drag.x1 - drag.x0) * canvas.width;
-      const rh = Math.abs(drag.y1 - drag.y0) * canvas.height;
-      ctx.fillStyle = "rgba(64, 92, 244, 0.22)";
+      const rx = Math.min(drag.x0, drag.x1) * cw;
+      const ry = Math.min(drag.y0, drag.y1) * ch;
+      const rw = Math.abs(drag.x1 - drag.x0) * cw;
+      const rh = Math.abs(drag.y1 - drag.y0) * ch;
+      ctx.fillStyle = "rgba(64, 92, 244, 0.2)";
       ctx.fillRect(rx, ry, rw, rh);
       ctx.strokeStyle = "#405cf4";
       ctx.lineWidth = 2;
       ctx.strokeRect(rx, ry, rw, rh);
     }
+
+    const activeCount = regions.filter((r) => r.enabled).length;
+    countEl.textContent = activeCount ? `已选 ${activeCount} 处区域` : "";
     modal.querySelector("[data-undo]").disabled = !regions.length;
     modal.querySelector("[data-clear]").disabled = !regions.length;
   }
@@ -362,50 +640,139 @@ export async function openRegionPicker(originalImage, initialRegions) {
     ];
   }
 
+  function samplePointColor(x, y) {
+    const px = Math.max(0, Math.min(cw - 1, Math.round(x * cw)));
+    const py = Math.max(0, Math.min(ch - 1, Math.round(y * ch)));
+    const sx = Math.max(0, px - 1);
+    const sy = Math.max(0, py - 1);
+    const sw = Math.min(cw, px + 2) - sx;
+    const sh = Math.min(ch, py + 2) - sy;
+    const data = origCtx.getImageData(sx, sy, sw, sh).data;
+    const rs = [],
+      gs = [],
+      bs = [];
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i + 3] < 20) continue;
+      rs.push(data[i]);
+      gs.push(data[i + 1]);
+      bs.push(data[i + 2]);
+    }
+    if (!rs.length) return canvasBg;
+    const mid = (arr) => arr.sort((a, b) => a - b)[Math.floor(arr.length / 2)];
+    return rgbToHex(mid(rs), mid(gs), mid(bs));
+  }
+
   canvas.onpointerdown = (e) => {
     if (e.button !== 0) return;
     const [x, y] = pt(e);
-    // Click existing box corner badge to delete
-    for (let i = regions.length - 1; i >= 0; i--) {
-      const r = regions[i];
-      if (
-        r.enabled &&
-        Math.abs(x - r.x) * canvas.width <= 22 &&
-        Math.abs(y - r.y) * canvas.height <= 22
-      ) {
-        regions.splice(i, 1);
-        draw();
-        return;
-      }
+    if (pickingColor) {
+      colorInput.value = samplePointColor(x, y);
+      pickingColor = false;
+      syncModeUI();
+      draw();
+      return;
+    }
+    const hit = badgeHit(x, y);
+    if (hit >= 0) {
+      regions.splice(hit, 1);
+      draw();
+      return;
     }
     canvas.setPointerCapture(e.pointerId);
     drag = { x0: x, y0: y, x1: x, y1: y };
     draw();
   };
   canvas.onpointermove = (e) => {
-    if (!drag) return;
-    [drag.x1, drag.y1] = pt(e);
-    draw();
+    const [x, y] = pt(e);
+    if (drag) {
+      drag.x1 = x;
+      drag.y1 = y;
+      draw();
+      return;
+    }
+    if (!pickingColor) {
+      canvas.style.cursor = badgeHit(x, y) >= 0 ? "pointer" : "crosshair";
+    }
   };
-  canvas.onpointerup = (e) => {
+  canvas.onpointerup = () => {
     if (!drag) return;
     const x = Math.min(drag.x0, drag.x1);
     const y = Math.min(drag.y0, drag.y1);
     const rw = Math.abs(drag.x1 - drag.x0);
     const rh = Math.abs(drag.y1 - drag.y0);
     drag = null;
-    if (rw >= 0.01 && rh >= 0.01) {
-      regions.push({
+    if (rw >= 0.008 && rh >= 0.008) {
+      const m = fillModeSelect.value;
+      const region = {
         x,
         y,
         w: rw,
         h: rh,
         enabled: true,
         source: "box",
-        label: "手动屏蔽区",
-      });
+        fill: m === "canvas" ? "bg" : m,
+        bgColor:
+          m === "canvas"
+            ? "canvas"
+            : m === "color"
+              ? colorInput.value.toLowerCase()
+              : "",
+        label:
+          m === "inpaint"
+            ? "AI修复区"
+            : m === "color"
+              ? `纯色覆盖 ${colorInput.value.toUpperCase()}`
+              : m === "canvas"
+                ? "画布背景区"
+                : "背景消除区",
+      };
+      regions.push(region);
     }
     draw();
+  };
+
+  fillModeSelect.onchange = () => {
+    syncModeUI();
+    draw();
+  };
+  eyedropperBtn.onclick = () => {
+    pickingColor = !pickingColor;
+    syncModeUI();
+  };
+  previewCheck.onchange = draw;
+
+  const stopHold = () => {
+    if (!holdingOriginal) return;
+    holdingOriginal = false;
+    draw();
+  };
+  holdOrigBtn.onpointerdown = () => {
+    holdingOriginal = true;
+    draw();
+  };
+  holdOrigBtn.onpointerup = stopHold;
+  holdOrigBtn.onpointerleave = stopHold;
+  holdOrigBtn.onpointercancel = stopHold;
+
+  modal.onkeydown = (e) => {
+    if (drag) return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+      e.preventDefault();
+      if (regions.length) {
+        regions.pop();
+        draw();
+      }
+    } else if (
+      (e.key === "Backspace" || e.key === "Delete") &&
+      e.target.tagName !== "INPUT" &&
+      e.target.tagName !== "SELECT"
+    ) {
+      if (regions.length) {
+        e.preventDefault();
+        regions.pop();
+        draw();
+      }
+    }
   };
 
   modal.querySelector("[data-undo]").onclick = () => {
@@ -423,70 +790,85 @@ export async function openRegionPicker(originalImage, initialRegions) {
   };
 
   document.body.append(modal);
+  syncModeUI();
   draw();
   modal.showModal();
   return new Promise((resolve) => {
     modal.onclose = () => {
+      origBuf.width = 0;
+      bgBuf.width = 0;
+      canvas.width = 0;
       modal.remove();
       resolve(result);
     };
   });
 }
 
-export function setupCleanup(container, getOriginal, scanText, refresh) {
-  let state = defaultCleanup();
+export function setupCleanup(
+  container,
+  getOriginal,
+  scanText,
+  refresh,
+  getContext = null,
+) {
+  let state = { ...defaultCleanup(), inpaintMode: "smart" };
   let scanning = false;
   let modelBusy = false;
   container.innerHTML = `
-    <strong>① 清理原图多余信息（预处理）</strong>
-    <small>先清除原图文字、旧 Logo、表格或杂边，再进入抠图、居中与模板排版。</small>
-    <div class="cleanup-actions">
-      <button type="button" data-scan>自动识别并清除原图文字</button>
-      <button type="button" data-pick>在原图框选多余区域</button>
-    </div>
-    <div class="cleanup-auto">
-      <label><input type="checkbox" data-auto-text>批量逐张自动清除原图文字</label>
-      <input type="text" data-whitelist placeholder="保留词（逗号分隔），如 CIKR, PA66" aria-label="保留词（逗号分隔）">
-      <div class="cleanup-inpaint-actions">
-        <button type="button" data-det-load>载入 DBNet 文字检测模型 (.onnx)</button>
-        <button type="button" data-det-remove hidden>移除检测模型</button>
-        <input type="file" data-det-file accept=".onnx" hidden aria-label="载入 PaddleOCR DBNet 文字检测模型">
-      </div>
-      <small data-det-status>文字检测：内置 Tesseract（可选载入 PaddleOCR v4/v5 DBNet .onnx ~4.5MB，大幅提升斜排/艺术字/反白水印召回）</small>
-    </div>
-    <div class="cleanup-inpaint">
-      <label>擦除填充模式
-        <select data-inpaint-mode>
-          <option value="fast">快速填补（纯色/梯度）</option>
-          <option value="smart">智能修复（结构扩散 / AI ONNX）</option>
-        </select>
-      </label>
-      <div class="cleanup-inpaint-model" data-inpaint-box hidden>
-        <div class="cleanup-inpaint-actions">
-          <button type="button" data-inpaint-load>载入 AI 修复模型 (.onnx)</button>
-          <button type="button" data-inpaint-remove hidden>移除模型</button>
-          <input type="file" data-inpaint-file accept=".onnx" hidden aria-label="载入本地 AI 修复模型">
+    <details class="panel-group cleanup-panel">
+      <summary>原图清理 <small data-cleanup-badge>未启用</small></summary>
+      <div class="panel-body">
+        <div class="cleanup-actions">
+          <button type="button" data-scan>自动去字</button>
+          <button type="button" data-pick>框选区域</button>
         </div>
-        <small data-inpaint-status>当前：离线结构扩散修复（开箱即用，可载入 LaMa / MI-GAN .onnx）</small>
+        <div class="cleanup-auto">
+          <label><input type="checkbox" data-auto-text>批量自动清除原图文字</label>
+          <input type="text" data-whitelist placeholder="保留词（逗号分隔），如 CIKR, PA66" aria-label="保留词（逗号分隔）">
+        </div>
+        <label>修复模式
+          <select data-inpaint-mode>
+            <option value="smart">智能修复（默认最佳）</option>
+            <option value="fast">快速填补（纯色/梯度）</option>
+          </select>
+        </label>
+        <div class="cleanup-quick">
+          <button type="button" data-corner>+ 右上角标</button>
+          <button type="button" data-top>+ 顶部40%</button>
+          <button type="button" data-reset>清空</button>
+        </div>
+        <details class="cleanup-crop">
+          <summary>四边裁切</summary>
+          <div class="cleanup-crop-grid">
+            <label>上 %<input type="range" data-crop="top" min="0" max="60" value="0"><span>0%</span></label>
+            <label>下 %<input type="range" data-crop="bottom" min="0" max="60" value="0"><span>0%</span></label>
+            <label>左 %<input type="range" data-crop="left" min="0" max="60" value="0"><span>0%</span></label>
+            <label>右 %<input type="range" data-crop="right" min="0" max="60" value="0"><span>0%</span></label>
+          </div>
+        </details>
+        <div class="cleanup-list" hidden></div>
+        <span role="status" class="panel-note"></span>
+        <details class="subtle-more" data-inpaint-box>
+          <summary>手动导入 Web 离线模型</summary>
+          <div class="subtle-more-body">
+            <div class="cleanup-inpaint-actions">
+              <button type="button" data-det-load>导入 DBNet (.onnx)</button>
+              <button type="button" data-det-remove hidden>移除</button>
+              <input type="file" data-det-file accept=".onnx" hidden aria-label="载入 PaddleOCR DBNet 文字检测模型">
+            </div>
+            <small data-det-status></small>
+            <div class="cleanup-inpaint-actions">
+              <button type="button" data-inpaint-load>导入修复模型 (.onnx)</button>
+              <button type="button" data-inpaint-remove hidden>移除</button>
+              <input type="file" data-inpaint-file accept=".onnx" hidden aria-label="载入本地 AI 修复模型">
+            </div>
+            <small data-inpaint-status></small>
+          </div>
+        </details>
       </div>
-    </div>
-    <div class="cleanup-quick">
-      <button type="button" data-corner>+ 清右上角标</button>
-      <button type="button" data-top>+ 清顶部40%图文</button>
-      <button type="button" data-reset>清空清理项</button>
-    </div>
-    <details class="cleanup-crop">
-      <summary>四边裁切（切掉旧标题 / 边框 / 水印边）</summary>
-      <div class="cleanup-crop-grid">
-        <label>上 %<input type="range" data-crop="top" min="0" max="60" value="0"><span>0</span></label>
-        <label>下 %<input type="range" data-crop="bottom" min="0" max="60" value="0"><span>0</span></label>
-        <label>左 %<input type="range" data-crop="left" min="0" max="60" value="0"><span>0</span></label>
-        <label>右 %<input type="range" data-crop="right" min="0" max="60" value="0"><span>0</span></label>
-      </div>
-    </details>
-    <div class="cleanup-list" hidden></div>
-    <span role="status" style="color:#59657b;font-size:12px"></span>`;
+    </details>`;
 
+  const cleanupBadge = container.querySelector("[data-cleanup-badge]");
   const scanBtn = container.querySelector("[data-scan]");
   const pickBtn = container.querySelector("[data-pick]");
   const autoTextInput = container.querySelector("[data-auto-text]");
@@ -582,7 +964,18 @@ export function setupCleanup(container, getOriginal, scanText, refresh) {
     state.regions.forEach((r, i) => {
       const row = document.createElement("div");
       row.className = "cleanup-item";
-      const tag = r.source === "ocr" ? "文字" : "框选";
+      const tag =
+        r.fill === "bg"
+          ? r.bgColor === "canvas"
+            ? "画布"
+            : "背景"
+          : r.fill === "color"
+            ? "纯色"
+            : r.fill === "inpaint"
+              ? "AI修"
+              : r.source === "ocr"
+                ? "文字"
+                : "框选";
       const desc = r.label || `${Math.round(r.w * 100)}%×${Math.round(r.h * 100)}%`;
       row.innerHTML = `<label><input type="checkbox"><span></span></label><button type="button" aria-label="删除">×</button>`;
       const cb = row.querySelector("input");
@@ -611,7 +1004,15 @@ export function setupCleanup(container, getOriginal, scanText, refresh) {
     const whitelistCount = parseWhitelist(state.whitelist).length;
     if (!state.autoText && !enabledCount && !cropped) {
       status.textContent = "";
+      if (cleanupBadge) cleanupBadge.textContent = "未启用";
       return;
+    }
+    if (cleanupBadge) {
+      const tags = [];
+      if (state.autoText) tags.push("自动去字");
+      if (enabledCount) tags.push(`${enabledCount}处`);
+      if (cropped) tags.push("裁切");
+      cleanupBadge.textContent = tags.join(" · ");
     }
     const parts = [];
     if (state.autoText) {
@@ -623,11 +1024,12 @@ export function setupCleanup(container, getOriginal, scanText, refresh) {
     }
     if (cropped) parts.push("已启用裁边");
     if (enabledCount) {
-      parts.push(
-        state.inpaintMode === "smart"
-          ? `已智能修复 ${enabledCount} 处区域`
-          : `已屏蔽 ${enabledCount} 处区域`,
-      );
+      const { bgRegions, inpaintRegions } = splitCleanupRegions(state);
+      const segs = [];
+      if (bgRegions.length) segs.push(`已消除 ${bgRegions.length} 处为背景色`);
+      if (inpaintRegions.length)
+        segs.push(`已智能修复 ${inpaintRegions.length} 处`);
+      parts.push(segs.join("、") || `已屏蔽 ${enabledCount} 处区域`);
     }
     status.textContent = parts.join(" · ") + "（抠图前优先执行）";
   }
@@ -800,7 +1202,11 @@ export function setupCleanup(container, getOriginal, scanText, refresh) {
   pickBtn.onclick = async () => {
     try {
       const img = await getOriginal();
-      const updated = await openRegionPicker(img, state.regions);
+      const ctx = typeof getContext === "function" ? getContext() : {};
+      const updated = await openRegionPicker(img, state.regions, {
+        ...ctx,
+        defaultFill: "bg",
+      });
       if (updated) {
         state = normalizeCleanup({ ...state, regions: updated });
         renderUI();
@@ -823,6 +1229,7 @@ export function setupCleanup(container, getOriginal, scanText, refresh) {
           h: 0.14,
           enabled: true,
           source: "box",
+          fill: "bg",
           label: "右上角标区",
         },
       ],

@@ -9,8 +9,8 @@
     <b><i data-lucide="layers"></i> Pic Studio</b>
     <div id="projects"></div>
     <small id="status">等待导入</small
-    ><button id="open"><i data-lucide="import"></i>导入素材</button
-    ><button id="gallery"><i data-lucide="layout-grid"></i>批量审核</button
+    ><button id="open"><i data-lucide="import"></i>导入</button
+    ><button id="gallery"><i data-lucide="layout-grid"></i>审核</button
     ><select id="scope" aria-label="导出范围">
       <option value="valid">待审与通过</option>
       <option value="approved">仅已通过</option></select
@@ -20,9 +20,9 @@
   </header>
   <section id="welcome">
     <div>
-      <small>商品实拍 · 本地处理</small>
+      <small class="welcome-eyebrow">本地商品图工作台</small>
       <h1>从产品照片开始</h1>
-      <p>选几张照片试效果，或用 Excel 匹配整批商品。</p>
+      <p>选几张实拍图试效果，或导入 Excel 批量匹配整批商品。</p>
       <button class="blue" id="pick">选择实拍照片</button>
       <input
         hidden
@@ -31,231 +31,186 @@
         id="photos"
         accept=".jpg,.jpeg,.png,.webp"
       />
-      <p>支持 JPG、PNG、WebP。每张照片单独成款，文件名作为临时 SKU。</p>
-      <button id="catalog">导入 Excel 和图片文件夹</button>
-      <button id="example">体验积木插画示例</button>
+      <p class="welcome-hint">支持 JPG、PNG、WebP，文件名自动作为临时 SKU</p>
+      <button id="catalog">导入 Excel 与图片目录</button>
+      <button id="example">体验积木示例</button>
       <p role="alert" id="photoError"></p>
     </div>
   </section>
   <main hidden>
-    <aside>
-      <h3>商品列表 <small id="count"></small></h3>
-      <input id="search" placeholder="搜索商品名称、SKU、货号" /><button
+    <aside class="sidebar-left">
+      <div class="sidebar-head">
+        <h3>商品</h3>
+        <small id="count"></small>
+      </div>
+      <input id="search" placeholder="搜索名称、SKU、货号" /><button
         id="issues"
         hidden
       ></button>
       <div id="list"></div>
     </aside>
-    <section>
+    <section class="workspace">
       <nav>
         <strong id="file"></strong
-        ><button id="single"><i data-lucide="pencil"></i>单图编辑</button
-        ><button id="restore" hidden>取消单图设置</button
-        ><button id="compare"><i data-lucide="columns-2"></i>查看原图</button>
+        ><button id="single"><i data-lucide="pencil"></i>单图</button
+        ><button id="restore" hidden>恢复批量</button
+        ><button id="compare"><i data-lucide="columns-2"></i>原图</button>
       </nav>
       <div class="info">
         <small id="note"></small
         ><label id="routing" hidden
-          ><input
-            type="checkbox"
-            id="edit"
-          />编辑默认方案（导出仍按规则）</label
-        ><small id="busy" hidden>AI 抠图中…</small>
+          ><input type="checkbox" id="edit" />编辑默认方案</label
+        ><small id="busy" hidden>处理中…</small>
       </div>
       <div id="singleBar" hidden>
-        仅修改当前图片<button id="discard">放弃</button
-        ><button class="blue" id="accept">保存单图</button>
+        单图编辑中<button id="discard">放弃</button
+        ><button class="blue" id="accept">保存</button>
       </div>
       <div class="tools">
         <button id="undo" title="撤销 Ctrl Z">
           <i data-lucide="undo-2"></i></button
         ><button id="redo" title="重做 Ctrl Y">
           <i data-lucide="redo-2"></i></button
-        ><button id="minus" title="缩小">−</button
+        ><span class="tools-sep"></span><button id="minus" title="缩小">−</button
         ><button id="fit" title="适应画布">100%</button
         ><button id="plus" title="放大">＋</button
-        ><button id="paint">修蒙版</button><button id="trace">流程预览</button
-        ><span id="verdict"></span>
+        >        <span class="tools-sep"></span><button id="paint">修蒙版</button
+        ><button id="eraseBox" title="框选区域移除多余信息并变为背景色">框选消除</button
+        ><button id="aiAnalyze" title="调用 DeepSeek V4.1 Flash 分析当前图片并按建议自动处理">AI 规划</button
+        ><button id="trace">流程</button><span id="verdict"></span>
       </div>
-      <div id="stage" title="滚轮缩放，中键或 Shift + Alt 拖动平移">
-        <canvas></canvas>
+      <div id="aiPlanBar" class="ai-plan-bar" hidden>
+        <span class="ai-plan-badge">DeepSeek</span>
+        <span id="aiPlanSummary" class="ai-plan-summary"></span>
+        <div class="ai-plan-actions">
+          <button type="button" id="aiPlanRerun">重分析</button>
+          <button type="button" id="aiPlanDismiss">撤销建议</button>
+        </div>
+      </div>
+      <div class="stage-wrap">
+        <div id="stage" title="滚轮缩放，中键或 Shift + Alt 拖动平移">
+          <canvas></canvas>
+        </div>
+        <div
+          id="stageBusy"
+          class="stage-busy"
+          hidden
+          role="status"
+          aria-live="polite"
+        >
+          <div class="stage-busy-card">
+            <div class="stage-busy-dots" aria-hidden="true">
+              <span></span><span></span><span></span>
+            </div>
+            <div id="stageBusyText" class="stage-busy-text">正在处理…</div>
+            <div id="stageBusySub" class="stage-busy-sub">处理完成前已锁定操作</div>
+          </div>
+        </div>
       </div>
       <div id="check" role="status"></div>
       <footer>
-        <button id="prev">‹</button>
+        <button id="prev" aria-label="上一张">‹</button>
         <div id="strip"></div>
-        <span id="page"></span><button id="next">›</button>
+        <span id="page"></span><button id="next" aria-label="下一张">›</button>
       </footer>
     </section>
     <aside id="rules">
-      <h3><i data-lucide="sliders-horizontal"></i>批量处理设置</h3>
+      <div id="engineBar">
+        <div class="engine-head">
+          <span class="engine-title">推理引擎</span>
+          <div id="engineSwitch" role="group" aria-label="切换推理引擎">
+            <button type="button" id="engineLocal" class="active">3090 本地</button
+            ><button type="button" id="engineWeb">Web 版</button>
+          </div>
+        </div>
+        <div class="engine-meta">
+          <span id="engineDot" class="engine-dot"></span>
+          <span id="engineStatus">正在连接本机最佳模型…</span>
+          <button type="button" id="engineAction" class="link-btn" hidden></button>
+        </div>
+        <div class="engine-planner">
+          <label
+            class="planner-toggle"
+            title="处理每张图片前自动调用 DeepSeek V4.1 Flash 分析最佳抠图、擦除与光影方案并执行"
+          >
+            <input type="checkbox" id="aiPlanAuto" />
+            <span>DeepSeek 智能规划</span>
+          </label>
+          <span id="aiPlanState" class="planner-state">检测中…</span>
+        </div>
+      </div>
       <div id="tabs">
-        <button data-tab="basic">基础</button
+        <button data-tab="basic">画面</button
+        ><button data-tab="auto">模板</button
         ><button data-tab="content">图层</button
-        ><button data-tab="flow">流程</button
-        ><button data-tab="auto">预设规则</button>
+        ><button data-tab="flow">导出</button>
       </div>
       <div id="auto">
-        <details open>
+        <details open class="panel-group">
           <summary>内置 CIKR 模板</summary>
           <div id="templates"></div>
         </details>
-        <details open>
+        <details open class="panel-group">
           <summary>我的预设</summary>
           <div id="presets"></div>
         </details>
         <article id="routes"></article>
       </div>
-      <details id="models" hidden>
-        <summary>本地 AI 模型包</summary>
-        <div id="localPack" class="model-group local-pack" hidden>
-          <div class="model-group-head">
-            <strong>本机已下载全套可商用模型（一键载入）</strong>
-            <span class="license-badge commercial">[免手动选文件]</span>
-          </div>
-          <small id="localPackInfo"></small>
-          <div class="model-actions">
-            <button type="button" id="localPackSync">一键载入全部本机模型</button>
-          </div>
-        </div>
-        <div id="gpuBridge" class="model-group gpu-bridge">
-          <div class="model-group-head">
-            <strong>本机独显 CUDA 加速（RTX 3090 Sidecar）</strong>
-            <span id="gpuBridgeBadge" class="license-badge">未连接</span>
-          </div>
-          <small>
-            运行 <code>scripts/start-3090-sidecar.ps1</code> 后开启，直接用本机 CUDA
-            Tensor Cores 0.2s 跑满 BEN2 FP16 / BiRefNet FP16 / IS-Net / MI-GAN /
-            Real-ESRGAN 4×→2×；未启动时自动回退浏览器本地引擎。
-          </small>
-          <label
-            ><input type="checkbox" id="gpuBridgeOn" />启用本机 GPU Sidecar
-            加速</label
-          >
-          <div class="model-actions">
-            <input
-              type="url"
-              id="gpuBridgeUrl"
-              aria-label="本机 GPU 服务地址"
-              value="http://127.0.0.1:7865"
-              style="flex: 1; min-width: 140px"
-            />
-            <button type="button" id="gpuBridgeTest">检测连接</button>
-          </div>
-          <small id="gpuBridgeStatus" role="status"></small>
-        </div>
-        <div class="model-group">
-          <div class="model-group-head">
-            <strong>可商用高精度模型（BEN2 / BiRefNet / IS-Net 本地载入）</strong>
-            <span class="license-badge commercial">[可商用]</span>
-          </div>
-          <small
-            >支持从本机载入 1024px 可商用 ONNX 权重，自动适配输入尺寸与 WebGPU
-            加速：推荐 BEN2（ben2*.onnx，MIT，复杂反光/半透明边缘最强）、BiRefNet-lite（birefnet*.onnx，MIT）或
-            IS-Net（isnet-general-use.onnx，Apache-2.0），载入后持久保存在浏览器；亦可载入
-            u2net.onnx（Apache-2.0，仅当前页面有效）。</small
-          >
-          <input
-            type="file"
-            id="weightsFile"
-            accept=".onnx"
-            aria-label="载入本地模型文件"
-          />
-        </div>
-        <div class="model-group">
-          <div class="model-group-head">
-            <strong>RMBG-1.4（仅非商用）</strong>
-            <span class="license-badge noncommercial">[仅非商用]</span>
-          </div>
-          <small
-            >RMBG-1.4 由 BRIA AI 发布，采用 bria-rmbg-1.4
-            许可，仅限非商业用途。下载后保存在当前浏览器，有 WebGPU 时每张不到 1
-            秒，否则约 10 秒；无法连接 HuggingFace
-            时，亦可通过上方文件框载入 model_fp16.onnx、model.onnx 或
-            model_quantized.onnx。</small
-          >
-          <div class="model-actions">
-            <button type="button" id="weightsGet">下载 RMBG-1.4</button
-            ><button type="button" id="weightsClear" hidden>
-              删除已保存模型
-            </button>
-          </div>
-        </div>
-        <div id="weightsList" class="saved-models" hidden></div>
-        <p id="weightsStatus" role="status"></p>
-      </details>
       <div id="defaults">
         <div id="basic">
-          <article id="cleanup"></article>
-          <article>
-            <strong>画布与背景</strong>
-            <label
-              >输出尺寸<select id="size">
-                <option>1200</option>
-                <option>1024</option>
-                <option>800</option>
-                <option>1500</option>
-                <option>1600</option>
-                <option>2000</option>
-              </select>
-              px 正方形</label
-            >
-            <label
-              >主体缩放<input
+          <article class="core-card">
+            <div class="field-row">
+              <label class="field-stack"
+                ><span>输出尺寸</span>
+                <select id="size">
+                  <option value="1024">1024 px</option>
+                  <option value="1200">1200 px</option>
+                  <option value="1600">1600 px</option>
+                  <option value="800">800 px</option>
+                  <option value="1500">1500 px</option>
+                  <option value="2000">2000 px</option>
+                </select></label
+              >
+              <label class="field-stack"
+                ><span>抠图方式</span>
+                <select id="mode">
+                  <option value="ai">AI 智能抠图</option>
+                  <option value="kit">AI 套装多零件</option>
+                  <option value="solid">纯色背景去背</option>
+                  <option value="keep">保留原图</option>
+                </select></label
+              >
+            </div>
+            <label class="slider-row"
+              ><span>主体缩放</span
+              ><input
                 type="range"
                 id="scale"
                 min="30"
                 max="120"
                 value="90"
-            /></label>
-            <select id="mode">
-              <option value="keep">保留原图 · 填充透明区域</option>
-              <option value="solid">替换边缘相连的纯色背景</option>
-              <option value="ai">AI 智能抠图 · 本地运行</option>
-              <option value="kit">AI 套装 · 浅色背景多零件</option>
-            </select>
-            <label id="modelOption" hidden
-              >抠图模型<select id="net">
-                <option value="lite">U²-NetP 轻量（内置 · 可商用）</option>
-                <option value="u2net">U²-Net 完整（需载入 · 可商用）</option>
-                <option value="isnet">
-                  IS-Net 通用高精度（Apache-2.0 可商用）
-                </option>
-                <option value="birefnet">
-                  BiRefNet-lite 高精度（MIT 可商用）
-                </option>
-                <option value="ben2">
-                  BEN2 复杂边缘/半透明高精度（MIT 可商用）
-                </option>
-                <option value="rmbg">RMBG-1.4 高精度（仅限非商用）</option>
-              </select></label
+              /><output id="scaleVal">90%</output></label
             >
-            <label id="edgeOption" hidden>
-              <input type="checkbox" id="hd" />按原图精修边缘（较慢）
-            </label>
-            <label id="tol" hidden
-              >色差容限<input
-                id="diff"
-                type="range"
-                min="0"
-                max="150"
-                value="40"
+            <label id="tol" class="slider-row" hidden
+              ><span>色差容限</span
+              ><input id="diff" type="range" min="0" max="150" value="40"
             /></label>
             <label
-              >背景样式<select id="bgStyle">
+              ><span>背景样式</span
+              ><select id="bgStyle">
                 <option value="solid">纯色背景</option>
-                <option value="radial-light">雾银径向渐变（CIKR 浅底）</option>
-                <option value="radial-dark">深石墨径向渐变（CIKR 深底）</option>
+                <option value="radial-light">雾银渐变（浅底）</option>
+                <option value="radial-dark">深石墨渐变（深底）</option>
               </select></label
             >
             <div id="colors"></div>
-            <label
-              ><input type="checkbox" id="trim" />按可见主体居中并缩放</label
-            >
-            <label
-              ><input type="checkbox" id="autoFit" />自动避让上方文字与参数表</label
-            >
+            <div class="check-grid">
+              <label><input type="checkbox" id="trim" />自动居中</label>
+              <label><input type="checkbox" id="autoFit" />避让图层</label>
+            </div>
           </article>
+          <div class="section-eyebrow">精修与效果</div>
+          <article id="cleanup"></article>
           <article id="deskew"></article>
           <article id="enhance"></article>
           <article id="upscale"></article>
@@ -267,61 +222,66 @@
         </div>
         <div id="content">
           <article id="layers"></article>
-          <article>
-            <strong>文字图层</strong>
-            <textarea
-              id="title"
-              rows="2"
-              maxlength="4096"
-              placeholder="输入文字或 {商品名称}"
-            ></textarea>
-            <div id="fields"></div>
-            <label
-              >文字位置<select id="pos">
-                <option>底部</option>
-                <option>顶部</option>
-                <option>居中</option></select
-              ><input type="color" id="ink" value="#192334"
-            /></label>
-            <label
-              >字号 %<input type="range" id="font" min="2" max="12" value="5"
-            /></label>
-            <label
-              ><input
-                type="checkbox"
-                id="cover"
-              />使用背景色覆盖整条文字区域</label
-            >
-          </article>
-          <article>
-            <button id="clearLogo" hidden>移除当前 Logo</button
-            ><strong>品牌 Logo</strong
-            ><input
-              type="file"
-              id="logo"
-              accept="image/png,image/jpeg,image/webp"
-            />
-            <label
-              >位置<select id="corner">
-                <option>左上</option>
-                <option>右上</option>
-                <option>左下</option>
-                <option>右下</option>
-              </select></label
-            >
-            <label
-              >宽度 %<input type="range" id="width" min="5" max="40" value="15"
-            /></label>
-          </article>
+          <details class="panel-group">
+            <summary>主标题文字</summary>
+            <div class="panel-body">
+              <textarea
+                id="title"
+                rows="2"
+                maxlength="4096"
+                placeholder="输入文字或 {商品名称}"
+              ></textarea>
+              <div id="fields"></div>
+              <label
+                >位置<select id="pos">
+                  <option>底部</option>
+                  <option>顶部</option>
+                  <option>居中</option></select
+                ><input type="color" id="ink" value="#192334"
+              /></label>
+              <label
+                >字号 %<input type="range" id="font" min="2" max="12" value="5"
+              /></label>
+              <label
+                ><input type="checkbox" id="cover" />背景色覆盖整条文字区</label
+              >
+            </div>
+          </details>
+          <details class="panel-group">
+            <summary>品牌 Logo</summary>
+            <div class="panel-body">
+              <button id="clearLogo" hidden>移除当前 Logo</button>
+              <input
+                type="file"
+                id="logo"
+                accept="image/png,image/jpeg,image/webp"
+              />
+              <label
+                >位置<select id="corner">
+                  <option>左上</option>
+                  <option>右上</option>
+                  <option>左下</option>
+                  <option>右下</option>
+                </select></label
+              >
+              <label
+                >宽度 %<input
+                  type="range"
+                  id="width"
+                  min="5"
+                  max="40"
+                  value="15"
+              /></label>
+            </div>
+          </details>
           <article id="ocr"></article>
           <button id="scanAll">逐图识别与词典替换</button>
         </div>
         <div id="flow">
-          <article id="workflow"></article>
-          <div id="seo"></div>
           <article>
-            <strong>导出命名</strong
-            ><input id="pattern" value="{SKU}_{序号}" /><label
+            <strong>导出命名与格式</strong>
+            <input id="pattern" value="{SKU}_{序号}" />
+            <label
               >图片格式<select id="format">
                 <option>webp</option>
                 <option>jpeg</option>
@@ -329,6 +289,79 @@
               </select></label
             >
           </article>
+          <div id="seo"></div>
+          <article id="workflow"></article>
+          <details id="models" class="panel-group advanced-models">
+            <summary>高级 · 手动模型与端点</summary>
+            <div class="panel-body">
+              <label id="modelOption"
+                >抠图模型<select id="net">
+                  <option value="birefnet-hr">BiRefNet-HR 2K 旗舰（3090）</option>
+                  <option value="ben2">BEN2 复杂边缘（推荐）</option>
+                  <option value="birefnet">BiRefNet-lite 高精度</option>
+                  <option value="isnet">IS-Net 通用高精度</option>
+                  <option value="lite">U²-NetP 轻量内置</option>
+                  <option value="u2net">U²-Net 完整</option>
+                  <option value="rmbg">RMBG-1.4（非商用）</option>
+                </select></label
+              >
+              <label id="edgeOption"
+                ><input type="checkbox" id="hd" />低清模型原图精修边缘（仅轻量模型）</label
+              >
+              <div id="gpuBridge" class="model-group">
+                <div class="model-group-head">
+                  <strong>本机 CUDA 服务</strong>
+                  <span id="gpuBridgeBadge" class="license-badge">未连接</span>
+                </div>
+                <label
+                  ><input type="checkbox" id="gpuBridgeOn" />优先使用本机 GPU
+                  Sidecar</label
+                >
+                <div class="model-actions">
+                  <input
+                    type="url"
+                    id="gpuBridgeUrl"
+                    aria-label="本机 GPU 服务地址"
+                    value="http://127.0.0.1:7865"
+                    style="flex: 1; min-width: 120px"
+                  />
+                  <button type="button" id="gpuBridgeTest">重连</button>
+                </div>
+                <small id="gpuBridgeStatus" role="status"></small>
+              </div>
+              <div id="localPack" class="model-group" hidden>
+                <div class="model-group-head">
+                  <strong>本机离线模型包</strong>
+                  <span class="license-badge commercial">可商用</span>
+                </div>
+                <small id="localPackInfo"></small>
+                <div class="model-actions">
+                  <button type="button" id="localPackSync">
+                    同步到浏览器缓存
+                  </button>
+                </div>
+              </div>
+              <div class="model-group">
+                <div class="model-group-head">
+                  <strong>手动导入 ONNX</strong>
+                </div>
+                <input
+                  type="file"
+                  id="weightsFile"
+                  accept=".onnx"
+                  aria-label="载入本地模型文件"
+                />
+                <div class="model-actions">
+                  <button type="button" id="weightsGet">下载 RMBG-1.4</button
+                  ><button type="button" id="weightsClear" hidden>
+                    清除缓存
+                  </button>
+                </div>
+              </div>
+              <div id="weightsList" class="saved-models" hidden></div>
+              <p id="weightsStatus" role="status"></p>
+            </div>
+          </details>
         </div>
       </div>
     </aside>
@@ -339,16 +372,15 @@
     <div id="report"></div>
     <div id="form">
       <button type="button" id="quick">仅导入照片 · 每张单独成款</button>
-      <p>自动识别前 20 行中的中英文表头。编号建议用文本格式以保留前导零。</p>
+      <p>自动识别前 20 行中的中英文表头，编号建议用文本格式保留前导零。</p>
       <input type="file" id="excel" accept=".xlsx" />
       <p>
-        选择图片目录，按子目录名或文件名前缀匹配，例如 A001/1.jpg 或
-        A001_01.jpg。
+        选择图片目录，按子目录名或文件名前缀匹配（如 A001/1.jpg 或
+        A001_01.jpg）。
       </p>
       <input type="file" id="folder" webkitdirectory multiple /><label
         ><input type="checkbox" id="advanced" />检查字段映射及图片匹配</label
-      ><small
-        >项目含原图，自动保存在当前浏览器。可在「项目」中备份与删除。</small
+      ><small>项目自动保存在本地浏览器，可在「项目」中备份或删除。</small
       ><button id="run" class="blue">导入并匹配</button>
     </div>
   </dialog>

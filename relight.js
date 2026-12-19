@@ -402,13 +402,14 @@ export async function applyRelightSmart(
   height,
   settings,
   envColor = [255, 255, 255],
+  { forceLocal25D = false } = {},
 ) {
   const cfg = normalizeRelight(settings);
   if (!activeRelight(cfg) || width <= 0 || height <= 0) {
     return { engine: "off", rgba };
   }
 
-  if (hasBridgeCapability("relight")) {
+  if (!forceLocal25D && hasBridgeCapability("relight")) {
     const env = Array.isArray(envColor) ? envColor : parseHexRgb(envColor);
     const key = [
       width,
@@ -461,22 +462,21 @@ export async function applyRelightSmart(
 }
 
 export function setupRelight(container, refresh) {
-  container.innerHTML = `<details class="relight-panel">
-    <summary>影棚重打光与融合 <small></small></summary>
-    <div class="relight-body">
-      <label>打光模式<select data-relight="preset">
-        <option value="off">关闭（保持原光）</option>
-        <option value="dark-rim">深底金属轮廓光（推荐深底）</option>
-        <option value="studio-soft">浅底柔棚光（推荐浅灰/白底）</option>
-        <option value="metallic">金属质感反射光（推荐CNC/阳极黑）</option>
-        <option value="sculpt">强立体塑形光</option>
+  container.innerHTML = `<details class="panel-group relight-panel">
+    <summary>棚拍重打光 <small></small></summary>
+    <div class="panel-body relight-body">
+      <label>模式<select data-relight="preset">
+        <option value="off">关闭</option>
+        <option value="dark-rim">深底轮廓光</option>
+        <option value="studio-soft">浅底柔棚光</option>
+        <option value="metallic">金属质感反射</option>
+        <option value="sculpt">强立体塑形</option>
       </select></label>
       <div class="relight-fields" hidden>
-        <label>主光塑形<input type="range" aria-label="主光塑形" data-relight="strength" min="0" max="100" step="1"><output></output></label>
-        <label>光源方向<input type="range" aria-label="光源方向" data-relight="angle" min="-180" max="180" step="5"><output></output></label>
-        <label>边缘轮廓光<input type="range" aria-label="边缘轮廓光" data-relight="rim" min="0" max="100" step="1"><output></output></label>
-        <label>背景环境光融合<input type="range" aria-label="背景环境光融合" data-relight="wrap" min="0" max="100" step="1"><output></output></label>
-        <small data-relight="hint">连接本机 RTX 3090 Sidecar 时自动启用 IC-Light 真物理重打光（含轮廓高光与金属反射，保留原图清晰文字与边缘）；离线时自动回退本地 2.5D 影棚塑光。</small>
+        <label class="slider-row"><span>主光</span><input type="range" aria-label="主光塑形" data-relight="strength" min="0" max="100" step="1"><output></output></label>
+        <label class="slider-row"><span>角度</span><input type="range" aria-label="光源方向" data-relight="angle" min="-180" max="180" step="5"><output></output></label>
+        <label class="slider-row"><span>轮廓光</span><input type="range" aria-label="边缘轮廓光" data-relight="rim" min="0" max="100" step="1"><output></output></label>
+        <label class="slider-row"><span>环境融合</span><input type="range" aria-label="背景环境光融合" data-relight="wrap" min="0" max="100" step="1"><output></output></label>
       </div>
     </div>
   </details>`;

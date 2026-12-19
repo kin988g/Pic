@@ -507,19 +507,22 @@ export function enhance(ctx, settings, original) {
 }
 
 export function setupEnhance(container, onChange, getOriginal) {
-  container.innerHTML = `<details><summary>照片精修 <small></small></summary>
-    <article>
+  container.innerHTML = `<details class="panel-group"><summary>画质精修 <small></small></summary>
+    <div class="panel-body">
     <label><input type="checkbox">自动补光</label>
-    ${controls.map(([key, label, min, max, step]) => `<label>${label}<input type="range" aria-label="${label}" data-tone="${key}" min="${min}" max="${max}" step="${step}" value="0"><output style="min-width:5em;text-align:right;font-variant-numeric:tabular-nums"></output></label>`).join("")}
-    <small>自动补光按每张照片单独计算，最多增加 0.35 EV。白平衡可用色温（冷到暖）和色调（绿到洋红）微调；清晰度与锐化仅作用于主体并防边缘光晕。</small>
+    ${controls.map(([key, label, min, max, step]) => `<label class="slider-row"><span>${label}</span><input type="range" aria-label="${label}" data-tone="${key}" min="${min}" max="${max}" step="${step}" value="0"><output></output></label>`).join("")}
     <button type="button">重置精修</button>
-    <div data-reference>
-      <p>同批校色 · 适用于同一浅灰色布景。以当前原图四边为参考，统一曝光和白平衡。启用后关闭自动补光。</p>
-      <button type="button" data-sample>用当前原图作参考</button>
-      <button type="button" data-clear>清除参考</button>
-      <p role="status"></p>
-    </div>
-    </article></details>`;
+    <details class="subtle-more" data-reference>
+      <summary>同批参考校色</summary>
+      <div class="subtle-more-body">
+        <div class="cleanup-inpaint-actions">
+          <button type="button" data-sample>以当前图为参考</button>
+          <button type="button" data-clear>清除</button>
+        </div>
+        <p role="status"></p>
+      </div>
+    </details>
+    </div></details>`;
   const auto = container.querySelector("input");
   const sliders = [...container.querySelectorAll("[data-tone]")];
   const summary = container.querySelector("summary small");

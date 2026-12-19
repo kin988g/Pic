@@ -480,14 +480,29 @@ export function drawBacklight(ctx, rect, halo) {
 }
 
 export function setupDefringe(container, refresh) {
-  container.innerHTML = `<strong>边缘净化与背光</strong>
-    <label>去白边强度<input type="range" aria-label="去白边强度" data-defringe="strength" min="0" max="100" step="1" value="0"><output style="min-width:3em;text-align:right;font-variant-numeric:tabular-nums"></output></label>
-    <label>深底背光分离<input type="range" aria-label="深底背光分离" data-defringe="halo" min="0" max="100" step="1" value="0"><output style="min-width:3em;text-align:right;font-variant-numeric:tabular-nums"></output></label>
-    <small>净化浅底抠图残留的边缘白边，并在深色背景上为暗色主体补一层柔和背光。</small>`;
+  container.innerHTML = `<details class="panel-group">
+    <summary>边缘净化与背光 <small data-defringe-badge>未启用</small></summary>
+    <div class="panel-body">
+      <label class="slider-row"><span>去白边</span><input type="range" aria-label="去白边强度" data-defringe="strength" min="0" max="100" step="1" value="0"><output></output></label>
+      <label class="slider-row"><span>深底背光</span><input type="range" aria-label="深底背光分离" data-defringe="halo" min="0" max="100" step="1" value="0"><output></output></label>
+    </div>
+  </details>`;
+  const badge = container.querySelector("[data-defringe-badge]");
   const sliders = [...container.querySelectorAll("[data-defringe]")];
   function sync() {
+    const vals = {};
     for (const el of sliders) {
       el.nextElementSibling.value = el.value + "%";
+      vals[el.dataset.defringe] = el.valueAsNumber;
+    }
+    if (badge) {
+      if (!vals.strength && !vals.halo) badge.textContent = "未启用";
+      else {
+        const parts = [];
+        if (vals.strength) parts.push(`去边 ${vals.strength}%`);
+        if (vals.halo) parts.push(`背光 ${vals.halo}%`);
+        badge.textContent = parts.join(" · ");
+      }
     }
   }
   function get() {

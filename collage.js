@@ -250,9 +250,9 @@ export function drawCollageLabels(ctx, s, placements, labels, opts = {}) {
 }
 
 export function setupCollage(container, refresh) {
-  container.innerHTML = `<details class="collage-panel">
-    <summary>多规格对比拼版 <small></small></summary>
-    <div class="collage-body">
+  container.innerHTML = `<details class="panel-group collage-panel">
+    <summary>多规格拼图 <small></small></summary>
+    <div class="panel-body collage-body">
       <label><input type="checkbox" data-collage="on">启用多规格同框拼版</label>
       <div class="collage-fields" hidden>
         <label>最大件数<input type="range" aria-label="最大件数" data-collage="maxItems" min="2" max="6" step="1"><output></output></label>

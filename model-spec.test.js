@@ -195,6 +195,16 @@ test("BEN2 可商用模型槽位支持文件名识别、5MiB+ 量化体积、Ima
   );
   assert.equal(normalizeModel({ model: "ben2" }), "ben2");
 
+  // BiRefNet-HR 2K flagship model (MIT, 2048px)
+  assert.equal(models["birefnet-hr"].size, 2048);
+  assert.equal(models["birefnet-hr"].license, "MIT");
+  assert.equal(models["birefnet-hr"].commercial, true);
+  assert.equal(
+    classifyLocalModel("birefnet-hr-matting-fp16.onnx", 450 * 1024 * 1024),
+    "birefnet-hr-local",
+  );
+  assert.equal(normalizeModel({ model: "birefnet-hr" }), "birefnet-hr");
+
   const px = new Uint8ClampedArray([128, 64, 32, 255]);
   const ben = tensorData(px, 1, "ben2");
   const bi = tensorData(px, 1, "birefnet");

@@ -23,6 +23,7 @@ Usage:
 
 import argparse
 import base64
+import gc
 import json
 import os
 import re
@@ -112,6 +113,44 @@ def query_nvidia_gpu():
     return "CPU", 0
 
 
+def query_nvidia_free_vram_mb() -> int:
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=memory.free",
+                "--format=csv,noheader,nounits",
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        ).decode("utf-8", errors="ignore").strip()
+        if out:
+            first = out.splitlines()[0].strip()
+            if first.isdigit():
+                return int(first)
+    except Exception:
+        pass
+    return 0
+
+
+def _is_oom_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            "bfcarena",
+            "failed to allocate",
+            "bad allocation",
+            "out of memory",
+            "cudaerrormemoryallocation",
+            "cudnn_status_alloc_failed",
+        )
+    )
+
+
+CUTOUT_PRIORITY = ("birefnet-hr", "ben2", "birefnet", "isnet")
+
+
 def discover_models(models_dir: Path):
     found = {
         "cutout": {},
@@ -125,7 +164,9 @@ def discover_models(models_dir: Path):
         return found
     for p in sorted(models_dir.glob("*.onnx")):
         name = p.name.lower()
-        if re.search(r"ben[-_]?2", name) and "ben2" not in found["cutout"]:
+        if re.search(r"birefnet[-_]?hr", name) and "birefnet-hr" not in found["cutout"]:
+            found["cutout"]["birefnet-hr"] = p
+        elif re.search(r"ben[-_]?2", name) and "ben2" not in found["cutout"]:
             found["cutout"]["ben2"] = p
         elif "birefnet" in name and "birefnet" not in found["cutout"]:
             found["cutout"]["birefnet"] = p
@@ -304,6 +345,141 @@ def sanitize_cutout_alpha(alpha_u8: "np.ndarray") -> "np.ndarray":
     return out
 
 
+def _box_blur_float(arr: "np.ndarray", radius: int) -> "np.ndarray":
+    """O(1)-per-pixel separable 2D box blur on float32 (H, W) or (H, W, C) arrays."""
+    if radius <= 0:
+        return arr
+    h, w = arr.shape[:2]
+    r = min(radius, max(h, w) - 1)
+    if r <= 0:
+        return arr
+    k = 2 * r + 1
+    if arr.ndim == 2:
+        pad_x = np.pad(arr, ((0, 0), (r, r)), mode="edge")
+        cs_x = np.concatenate([np.zeros((h, 1), dtype=np.float32), np.cumsum(pad_x, axis=1, dtype=np.float32)], axis=1)
+        horiz = (cs_x[:, k:] - cs_x[:, :w]) / float(k)
+        pad_y = np.pad(horiz, ((r, r), (0, 0)), mode="edge")
+        cs_y = np.concatenate([np.zeros((1, w), dtype=np.float32), np.cumsum(pad_y, axis=0, dtype=np.float32)], axis=0)
+        return (cs_y[k:, :] - cs_y[:h, :]) / float(k)
+    pad_x = np.pad(arr, ((0, 0), (r, r), (0, 0)), mode="edge")
+    cs_x = np.concatenate(
+        [np.zeros((h, 1, arr.shape[2]), dtype=np.float32), np.cumsum(pad_x, axis=1, dtype=np.float32)],
+        axis=1,
+    )
+    horiz = (cs_x[:, k:, :] - cs_x[:, :w, :]) / float(k)
+    pad_y = np.pad(horiz, ((r, r), (0, 0), (0, 0)), mode="edge")
+    cs_y = np.concatenate(
+        [np.zeros((1, w, arr.shape[2]), dtype=np.float32), np.cumsum(pad_y, axis=0, dtype=np.float32)],
+        axis=0,
+    )
+    return (cs_y[k:, :, :] - cs_y[:h, :, :]) / float(k)
+
+
+def fuse_hr_and_ben2(alpha_hr_u8: "np.ndarray", alpha_ben_u8: "np.ndarray") -> "np.ndarray":
+    """
+    Shadow-gated consensus fusion between 2048px BiRefNet-HR-matting and 1024px BEN2:
+      - BiRefNet-HR-matting excels at ultra-fine 1-2px metallic wires/hooks and inner holes,
+        but tends to emit soft 10-50% translucent haze on white-table shadows & bokeh.
+      - BEN2 produces crisp hard-surface product masks with ~2.5x less background shadow fog.
+    Where BEN2 confirms foreground, keep full 2K HR precision (and seal interior softness).
+    Where BEN2 says clean background, preserve high-confidence 2K wires (hr >= 0.52..0.72)
+    while cleanly gating away milky studio shadow fog.
+    """
+    hr = alpha_hr_u8.astype(np.float32) / 255.0
+    ben = alpha_ben_u8.astype(np.float32) / 255.0
+
+    ben_gate = np.clip(ben / 0.14, 0.0, 1.0)
+    wire_conf = np.clip((hr - 0.50) / 0.22, 0.0, 1.0)
+    wire_conf = wire_conf * wire_conf * (3.0 - 2.0 * wire_conf)
+    keep = np.maximum(ben_gate, wire_conf)
+
+    # Seal interior matting translucency where BEN2 is strongly solid
+    solid_boost = np.where((ben >= 0.72) & (hr >= 0.40), np.maximum(hr, ben), hr)
+    fused = np.clip(solid_boost * keep, 0.0, 1.0)
+    return np.clip(np.rint(fused * 255.0), 0, 255).astype(np.uint8)
+
+
+def decontaminate_foreground(rgb_u8: "np.ndarray", alpha_u8: "np.ndarray") -> "np.ndarray":
+    """
+    Fast multi-scale foreground color decontamination (unmixing) along alpha
+    boundaries. Strips background color spill / white-gray halos from semi-
+    transparent pixels (0.015 < a < 0.985) using the matting equation:
+        I = a * F + (1 - a) * B  =>  F_unmix = (I - (1 - a) * B_est) / a
+    blended smoothly with local interior foreground propagation F_est for noise
+    stability at low alpha. Solid interior pixels (a >= 251) stay 100% untouched.
+    """
+    h, w = alpha_u8.shape
+    if h < 8 or w < 8:
+        return rgb_u8.copy()
+
+    trans = (alpha_u8 > 3) & (alpha_u8 < 251)
+    if not np.any(trans):
+        out = rgb_u8.copy()
+        out[alpha_u8 <= 3] = 0
+        return out
+
+    fg_conf = alpha_u8 >= 245
+    bg_conf = alpha_u8 <= 10
+    if not np.any(fg_conf) or not np.any(bg_conf):
+        out = rgb_u8.copy()
+        out[alpha_u8 <= 3] = 0
+        return out
+
+    rgb_f = rgb_u8.astype(np.float32)
+    a = alpha_u8.astype(np.float32) / 255.0
+
+    # Weighted foreground color propagation (near r=5, fallback wide r=18)
+    # Include medium-high alpha (>=0.55) so thin 2px bright metallic wire hooks retain
+    # their own specular color rather than pulling dark body tones from 18px away.
+    fg_w = np.where(fg_conf, 1.0, np.clip((a - 0.55) / 0.40, 0.0, 1.0) ** 2).astype(np.float32)
+    fg_rgb = rgb_f * fg_w[:, :, None]
+    fg_num_s = _box_blur_float(fg_rgb, 5)
+    fg_den_s = _box_blur_float(fg_w, 5)
+    fg_num_l = _box_blur_float(fg_rgb, 18)
+    fg_den_l = _box_blur_float(fg_w, 18)
+    fg_den = np.where(fg_den_s > 1e-3, fg_den_s, fg_den_l)
+    fg_num = np.where(fg_den_s[:, :, None] > 1e-3, fg_num_s, fg_num_l)
+    has_fg = fg_den > 1e-4
+    f_est = np.where(
+        has_fg[:, :, None],
+        fg_num / np.maximum(fg_den[:, :, None], 1e-4),
+        rgb_f,
+    )
+
+    # Weighted background color propagation (near r=6, fallback wide r=20)
+    bg_w = np.where(bg_conf, 1.0, np.clip((0.25 - a) / 0.25, 0.0, 1.0) ** 2).astype(np.float32)
+    bg_rgb = rgb_f * bg_w[:, :, None]
+    bg_num_s = _box_blur_float(bg_rgb, 6)
+    bg_den_s = _box_blur_float(bg_w, 6)
+    bg_num_l = _box_blur_float(bg_rgb, 20)
+    bg_den_l = _box_blur_float(bg_w, 20)
+    bg_den = np.where(bg_den_s > 1e-3, bg_den_s, bg_den_l)
+    bg_num = np.where(bg_den_s[:, :, None] > 1e-3, bg_num_s, bg_num_l)
+    has_bg = bg_den > 1e-4
+    b_est = np.where(
+        has_bg[:, :, None],
+        bg_num / np.maximum(bg_den[:, :, None], 1e-4),
+        rgb_f,
+    )
+
+    # Analytical unmixing + stability blend with propagated interior foreground
+    a3 = a[:, :, None]
+    f_unmix = np.clip((rgb_f - (1.0 - a3) * b_est) / np.maximum(a3, 0.14), 0.0, 255.0)
+    # High alpha trusts analytical unmixing (preserves crisp metallic micro-highlights);
+    # low alpha leans toward clean interior foreground F_est (eliminates halo & noise).
+    w_unmix = np.clip((a3 - 0.12) / 0.68, 0.0, 1.0) ** 1.4
+    f_clean = np.where(
+        has_bg[:, :, None],
+        w_unmix * f_unmix + (1.0 - w_unmix) * f_est,
+        f_est,
+    )
+
+    out = rgb_u8.copy()
+    out[trans] = np.clip(np.rint(f_clean[trans]), 0, 255).astype(np.uint8)
+    out[alpha_u8 <= 3] = 0
+    return out
+
+
 class LamaWorker:
     def __init__(self, python_exe: str, model_path: Path):
         self.python_exe = python_exe
@@ -465,11 +641,17 @@ class ICLightSubprocess:
 
     def close(self):
         if self.proc is not None:
-            try:
-                self.proc.terminate()
-            except Exception:
-                pass
+            proc = self.proc
             self.proc = None
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
 
 
 class GpuModelRuntime:
@@ -483,6 +665,7 @@ class GpuModelRuntime:
         self.catalog = discover_models(models_dir)
         self.gpu_name, self.vram_mb = query_nvidia_gpu()
         self.lock = threading.Lock()
+        self.infer_lock = threading.Lock()
         self.sessions = {}
         self.available_providers = (
             ort.get_available_providers() if ort is not None else []
@@ -559,7 +742,12 @@ class GpuModelRuntime:
             "vramMB": self.vram_mb,
             "capabilities": self.capabilities(),
             "models": {
-                "cutout": sorted(self.catalog["cutout"].keys()),
+                "cutout": [
+                    m for m in CUTOUT_PRIORITY if m in self.catalog["cutout"]
+                ]
+                + sorted(
+                    m for m in self.catalog["cutout"] if m not in CUTOUT_PRIORITY
+                ),
                 "inpaint": primary_inpaint,
                 "upscale": self.catalog["upscale"].name if self.catalog["upscale"] else None,
                 "relight": "ic-light-sd15-fc" if self.iclight is not None else None,
@@ -570,6 +758,48 @@ class GpuModelRuntime:
             "runtimeReady": (ort is not None and np is not None and Image is not None)
             or self.lama is not None,
         }
+
+    def release_vram(self, keep_keys=(), close_workers: bool = True):
+        """Release resident GPU workers and unused ONNX sessions to reclaim VRAM."""
+        freed = []
+        if close_workers:
+            if self.iclight is not None and self.iclight.proc is not None:
+                self.iclight.close()
+                freed.append("ic-light")
+            if self.lama is not None and self.lama.proc is not None:
+                self.lama.close()
+                freed.append("big-lama")
+        keep = set(keep_keys)
+        with self.lock:
+            drop_keys = [k for k in list(self.sessions.keys()) if k not in keep]
+            for k in drop_keys:
+                self.sessions.pop(k, None)
+                freed.append(k)
+        if freed:
+            gc.collect()
+            print(
+                f"[gpu-sidecar] Reclaimed VRAM from idle modules: {', '.join(freed)}",
+                flush=True,
+            )
+
+    def _ensure_vram_for_2k(self):
+        """Ensure sufficient contiguous GPU VRAM before running heavy 2048px BiRefNet-HR."""
+        if not self.prefer_cuda:
+            return
+        has_heavy_resident = (
+            (self.iclight is not None and self.iclight.proc is not None)
+            or (self.lama is not None and self.lama.proc is not None)
+            or ("upscale" in self.sessions)
+            or ("inpaint:migan" in self.sessions)
+        )
+        if not has_heavy_resident:
+            return
+        free_mb = query_nvidia_free_vram_mb()
+        if free_mb and free_mb < 15500:
+            self.release_vram(
+                keep_keys=("cutout:birefnet-hr", "cutout:ben2"),
+                close_workers=True,
+            )
 
     def _get_session(self, key: str, path: Path):
         if ort is None:
@@ -601,47 +831,56 @@ class GpuModelRuntime:
             print(f"[gpu-sidecar] Loaded {key} ({path.name}) on {used}", flush=True)
             return sess, used
 
-    def run_cutout(self, rgba_bytes: bytes, width: int, height: int, model: str = "ben2"):
-        cutouts = self.catalog["cutout"]
-        if model not in cutouts:
-            # Pick best available commercial model: ben2 -> birefnet -> isnet
-            for fallback in ("ben2", "birefnet", "isnet"):
-                if fallback in cutouts:
-                    model = fallback
-                    break
-            else:
-                raise RuntimeError("No cutout ONNX model found in models/")
+    def _infer_matte_letterboxed(
+        self,
+        sess,
+        in_meta,
+        out_name: str,
+        rgb_np: "np.ndarray",
+        infer_w: int,
+        infer_h: int,
+        model: str,
+        shrink_arena: bool = False,
+    ) -> "np.ndarray":
+        """Run matting ONNX with aspect-ratio-preserving edge-replicated letterboxing."""
+        h, w = rgb_np.shape[:2]
+        scale = min(infer_w / float(w), infer_h / float(h))
+        new_w = max(1, min(infer_w, int(round(w * scale))))
+        new_h = max(1, min(infer_h, int(round(h * scale))))
+        pad_x = (infer_w - new_w) // 2
+        pad_y = (infer_h - new_h) // 2
 
-        sess, used = self._get_session(f"cutout:{model}", cutouts[model])
-        in_meta = sess.get_inputs()[0]
-        in_name = in_meta.name
-        shape = in_meta.shape
-        infer_h = int(shape[2]) if len(shape) == 4 and isinstance(shape[2], int) and shape[2] >= 128 else 1024
-        infer_w = int(shape[3]) if len(shape) == 4 and isinstance(shape[3], int) and shape[3] >= 128 else 1024
-
-        # Pick true alpha output head (first spatial 1-channel output or first output)
-        out_name = sess.get_outputs()[0].name
-        for o in sess.get_outputs():
-            if re.search(r"(alpha|mask|matte|output_image)", o.name, re.I):
-                out_name = o.name
-                break
-
-        rgba_arr = np.frombuffer(rgba_bytes, dtype=np.uint8).reshape((height, width, 4)).copy()
-        rgb_img = Image.fromarray(rgba_arr[:, :, :3], mode="RGB").resize(
-            (infer_w, infer_h), Image.Resampling.BILINEAR
+        resample = Image.Resampling.LANCZOS if scale < 1.0 else Image.Resampling.BILINEAR
+        resized = np.asarray(
+            Image.fromarray(rgb_np, mode="RGB").resize((new_w, new_h), resample),
+            dtype=np.uint8,
         )
-        arr = np.asarray(rgb_img, dtype=np.float32) / 255.0
+        if new_w != infer_w or new_h != infer_h:
+            padded = np.pad(
+                resized,
+                ((pad_y, infer_h - new_h - pad_y), (pad_x, infer_w - new_w - pad_x), (0, 0)),
+                mode="edge",
+            )
+        else:
+            padded = resized
 
+        arr = padded.astype(np.float32) / 255.0
         if model == "isnet":
             arr = arr - 0.5
         else:
-            # BEN2 & BiRefNet use standard ImageNet normalization
             mean = np.array(IMAGENET_MEAN, dtype=np.float32).reshape((1, 1, 3))
             std = np.array(IMAGENET_STD, dtype=np.float32).reshape((1, 1, 3))
             arr = (arr - mean) / std
 
-        inp = np.transpose(arr, (2, 0, 1))[None, ...].astype(np.float32, copy=False)
-        out = sess.run([out_name], {in_name: inp})[0]
+        want_fp16 = "float16" in str(getattr(in_meta, "type", "")).lower()
+        inp = np.transpose(arr, (2, 0, 1))[None, ...].astype(
+            np.float16 if want_fp16 else np.float32, copy=False
+        )
+        run_opts = None
+        if shrink_arena and ort is not None:
+            run_opts = ort.RunOptions()
+            run_opts.add_run_config_entry("memory.enable_memory_arena_shrinkage", "gpu:0")
+        out = sess.run([out_name], {in_meta.name: inp}, run_options=run_opts)[0]
         matte = np.squeeze(out).astype(np.float32, copy=False)
         if matte.ndim == 3:
             matte = matte[0]
@@ -655,18 +894,242 @@ class GpuModelRuntime:
             hi = float(np.nanmax(matte))
         if hi - lo > 1e-4 and (lo > 0.02 or hi < 0.98):
             matte = (matte - lo) / (hi - lo)
-        alpha_small = np.clip(np.rint(matte * 255.0), 0, 255).astype(np.uint8)
-        alpha_full = np.asarray(
-            Image.fromarray(alpha_small, mode="L").resize(
-                (width, height), Image.Resampling.BILINEAR
-            ),
+
+        # Un-letterbox exact active region back to original aspect ratio
+        mh, mw = matte.shape[:2]
+        if (mw, mh) != (infer_w, infer_h):
+            sx = mw / float(infer_w)
+            sy = mh / float(infer_h)
+            cx0 = max(0, int(round(pad_x * sx)))
+            cy0 = max(0, int(round(pad_y * sy)))
+            cx1 = min(mw, max(cx0 + 1, int(round((pad_x + new_w) * sx))))
+            cy1 = min(mh, max(cy0 + 1, int(round((pad_y + new_h) * sy))))
+            cropped = matte[cy0:cy1, cx0:cx1]
+        else:
+            cropped = matte[pad_y : pad_y + new_h, pad_x : pad_x + new_w]
+
+        alpha_crop = np.clip(np.rint(cropped * 255.0), 0, 255).astype(np.uint8)
+        if alpha_crop.shape[1] == w and alpha_crop.shape[0] == h:
+            return alpha_crop
+        return np.asarray(
+            Image.fromarray(alpha_crop, mode="L").resize((w, h), Image.Resampling.BILINEAR),
             dtype=np.uint8,
         )
+
+    @staticmethod
+    def _pick_output_name(sess) -> str:
+        out_name = sess.get_outputs()[0].name
+        for o in sess.get_outputs():
+            if re.search(r"(alpha|mask|matte|output_image)", o.name, re.I):
+                return o.name
+        return out_name
+
+    @staticmethod
+    def _infer_dims(in_meta, default_side: int):
+        shape = in_meta.shape
+        ih = int(shape[2]) if len(shape) == 4 and isinstance(shape[2], int) and shape[2] >= 128 else default_side
+        iw = int(shape[3]) if len(shape) == 4 and isinstance(shape[3], int) and shape[3] >= 128 else default_side
+        return iw, ih
+
+    def run_cutout(
+        self,
+        rgba_bytes: bytes,
+        width: int,
+        height: int,
+        model: str = "birefnet-hr",
+        crop_zoom: bool = True,
+        decontaminate: bool = True,
+    ):
+        with self.infer_lock:
+            return self._run_cutout_locked(
+                rgba_bytes,
+                width,
+                height,
+                model=model,
+                crop_zoom=crop_zoom,
+                decontaminate=decontaminate,
+            )
+
+    def _run_cutout_locked(
+        self,
+        rgba_bytes: bytes,
+        width: int,
+        height: int,
+        model: str = "birefnet-hr",
+        crop_zoom: bool = True,
+        decontaminate: bool = True,
+    ):
+        cutouts = self.catalog["cutout"]
+        if model not in cutouts:
+            # Pick best available commercial model: birefnet-hr -> ben2 -> birefnet -> isnet
+            for fallback in CUTOUT_PRIORITY:
+                if fallback in cutouts:
+                    model = fallback
+                    break
+            else:
+                raise RuntimeError("No cutout ONNX model found in models/")
+
+        is_2k = model == "birefnet-hr"
+        if is_2k:
+            self._ensure_vram_for_2k()
+
+        rgba_arr = np.frombuffer(rgba_bytes, dtype=np.uint8).reshape((height, width, 4)).copy()
+        rgb_full = rgba_arr[:, :, :3]
+
+        def _execute_cutout(active_model: str):
+            active_2k = active_model == "birefnet-hr"
+            sess, used = self._get_session(f"cutout:{active_model}", cutouts[active_model])
+            in_meta = sess.get_inputs()[0]
+            infer_w, infer_h = self._infer_dims(in_meta, 2048 if active_2k else 1024)
+            out_name = self._pick_output_name(sess)
+
+            t_infer = time.perf_counter()
+
+            # Two-Stage Crop-Zoom + BEN2 Shadow-Gated Consensus:
+            # Always run fast 1024px BEN2 alongside 2048px BiRefNet-HR (~0.3-0.8s) so we can:
+            #   1. Locate ROI for Crop-Zoom when crop_zoom=True (single product), AND
+            #   2. Fuse BEN2's shadow-clean hard-surface mask with BiRefNet-HR's 2K wire/edge matte
+            #      to eliminate soft studio shadow fog while preserving fine 1-2px details.
+            roi_box = None
+            alpha_p1 = None
+            alpha_ben = None
+            if active_2k and "ben2" in cutouts and min(width, height) >= 128:
+                loc_sess, _ = self._get_session("cutout:ben2", cutouts["ben2"])
+                loc_in = loc_sess.get_inputs()[0]
+                lw, lh = self._infer_dims(loc_in, 1024)
+                loc_out = self._pick_output_name(loc_sess)
+                alpha_ben = self._infer_matte_letterboxed(
+                    loc_sess, loc_in, loc_out, rgb_full, lw, lh, "ben2", shrink_arena=True
+                )
+                alpha_p1 = alpha_ben
+            elif crop_zoom and min(width, height) >= 128:
+                if active_2k:
+                    loc_model = next((m for m in ("birefnet", "isnet") if m in cutouts), None)
+                    if loc_model is not None:
+                        loc_sess, _ = self._get_session(f"cutout:{loc_model}", cutouts[loc_model])
+                        loc_in = loc_sess.get_inputs()[0]
+                        lw, lh = self._infer_dims(loc_in, 1024)
+                        loc_out = self._pick_output_name(loc_sess)
+                        alpha_p1 = self._infer_matte_letterboxed(
+                            loc_sess, loc_in, loc_out, rgb_full, lw, lh, loc_model, shrink_arena=True
+                        )
+                else:
+                    alpha_p1 = self._infer_matte_letterboxed(
+                        sess, in_meta, out_name, rgb_full, infer_w, infer_h, active_model, shrink_arena=False
+                    )
+
+            if crop_zoom and alpha_p1 is not None and min(width, height) >= 128:
+                ys, xs = np.nonzero(alpha_p1 >= 12)
+                if ys.size > 64:
+                    x0, x1 = int(xs.min()), int(xs.max()) + 1
+                    y0, y1 = int(ys.min()), int(ys.max()) + 1
+                    bw = x1 - x0
+                    bh = y1 - y0
+                    pad_frac = 0.14 if active_2k else 0.10
+                    pad = max(32 if active_2k else 24, int(round(max(bw, bh) * pad_frac)))
+                    rx0 = max(0, x0 - pad)
+                    ry0 = max(0, y0 - pad)
+                    rx1 = min(width, x1 + pad)
+                    ry1 = min(height, y1 + pad)
+                    roi_w = rx1 - rx0
+                    roi_h = ry1 - ry0
+                    if (
+                        roi_w >= 64
+                        and roi_h >= 64
+                        and max(roi_w / float(width), roi_h / float(height)) <= 0.82
+                    ):
+                        roi_box = (rx0, ry0, rx1, ry1)
+
+            if roi_box is not None:
+                rx0, ry0, rx1, ry1 = roi_box
+                roi_w, roi_h = rx1 - rx0, ry1 - ry0
+                alpha_roi = self._infer_matte_letterboxed(
+                    sess,
+                    in_meta,
+                    out_name,
+                    rgb_full[ry0:ry1, rx0:rx1],
+                    infer_w,
+                    infer_h,
+                    active_model,
+                    shrink_arena=active_2k,
+                )
+                # Smooth border feather inside ROI margins prevents any rectangular seam
+                feather = max(8, min(32, int(round(min(roi_w, roi_h) * 0.03))))
+                wy = np.ones(roi_h, dtype=np.float32)
+                wx = np.ones(roi_w, dtype=np.float32)
+                ramp = np.linspace(0.0, 1.0, feather, dtype=np.float32)
+                if ry0 > 0:
+                    wy[:feather] = ramp
+                if ry1 < height:
+                    wy[-feather:] = ramp[::-1]
+                if rx0 > 0:
+                    wx[:feather] = ramp
+                if rx1 < width:
+                    wx[-feather:] = ramp[::-1]
+                blend = wy[:, None] * wx[None, :]
+                base_alpha = np.zeros((height, width), dtype=np.float32) if active_2k else alpha_p1.astype(np.float32)
+                base_alpha[ry0:ry1, rx0:rx1] = (
+                    blend * alpha_roi.astype(np.float32)
+                    + (1.0 - blend) * base_alpha[ry0:ry1, rx0:rx1]
+                )
+                alpha_full = np.clip(np.rint(base_alpha), 0, 255).astype(np.uint8)
+            elif alpha_p1 is not None and not active_2k:
+                alpha_full = alpha_p1
+            else:
+                # Full-frame 2048px BiRefNet-HR (kit mode or subject filling >82% of frame)
+                alpha_full = self._infer_matte_letterboxed(
+                    sess,
+                    in_meta,
+                    out_name,
+                    rgb_full,
+                    infer_w,
+                    infer_h,
+                    active_model,
+                    shrink_arena=active_2k,
+                )
+
+            if active_2k and alpha_ben is not None:
+                alpha_full = fuse_hr_and_ben2(alpha_full, alpha_ben)
+
+            return alpha_full, used, active_model, (time.perf_counter() - t_infer) * 1000.0
+
+        try:
+            alpha_full, used, model_used, infer_ms = _execute_cutout(model)
+        except Exception as exc:
+            if not _is_oom_error(exc):
+                raise
+            print(
+                f"[gpu-sidecar] Cutout ({model}) hit GPU VRAM limit ({exc}); reclaiming VRAM and retrying...",
+                flush=True,
+            )
+            self.release_vram(keep_keys=(), close_workers=True)
+            try:
+                alpha_full, used, model_used, infer_ms = _execute_cutout(model)
+            except Exception as retry_exc:
+                if is_2k and _is_oom_error(retry_exc):
+                    fb = next((m for m in ("ben2", "birefnet", "isnet") if m in cutouts), None)
+                    if fb is not None:
+                        print(
+                            f"[gpu-sidecar] 2K retry still OOM; falling back cleanly to {fb}",
+                            flush=True,
+                        )
+                        self.release_vram(keep_keys=(), close_workers=True)
+                        alpha_full, used, model_used, infer_ms = _execute_cutout(fb)
+                    else:
+                        raise
+                else:
+                    raise
+
         alpha_full = sanitize_cutout_alpha(alpha_full)
+
+        # Strip background color spill / white-gray halo along semi-transparent edges
+        if decontaminate:
+            rgba_arr[:, :, :3] = decontaminate_foreground(rgb_full, alpha_full)
+
         # Preserve original transparency if caller already masked regions
         orig_a = rgba_arr[:, :, 3].astype(np.uint16)
         rgba_arr[:, :, 3] = ((orig_a * alpha_full.astype(np.uint16) + 127) // 255).astype(np.uint8)
-        return rgba_arr.tobytes(), width, height, used
+        return rgba_arr.tobytes(), width, height, used, model_used, infer_ms
 
     def _run_inpaint_migan(
         self, rgba_bytes: bytes, mask_bytes: bytes, width: int, height: int
@@ -756,40 +1219,42 @@ class GpuModelRuntime:
         max_side: int = 1024,
         feather: int = 3,
     ):
-        eng = str(engine or "auto").strip().lower()
-        if eng in ("auto", "big-lama", "lama"):
-            if self.lama is not None:
-                try:
-                    return self.lama.inpaint(
-                        rgba_bytes,
-                        mask_bytes,
-                        width,
-                        height,
-                        max_side=max_side,
-                        feather=feather,
-                    )
-                except Exception as exc:
-                    if eng == "auto" and self.catalog["inpaint_migan"] is not None:
-                        print(
-                            f"[gpu-sidecar] Big-LaMa failed ({exc}), falling back to MI-GAN",
-                            flush=True,
+        with self.infer_lock:
+            eng = str(engine or "auto").strip().lower()
+            if eng in ("auto", "big-lama", "lama"):
+                if self.lama is not None:
+                    try:
+                        return self.lama.inpaint(
+                            rgba_bytes,
+                            mask_bytes,
+                            width,
+                            height,
+                            max_side=max_side,
+                            feather=feather,
                         )
-                        return self._run_inpaint_migan(rgba_bytes, mask_bytes, width, height)
-                    raise
-            if eng == "auto" and self.catalog["inpaint_migan"] is not None:
+                    except Exception as exc:
+                        if eng == "auto" and self.catalog["inpaint_migan"] is not None:
+                            print(
+                                f"[gpu-sidecar] Big-LaMa failed ({exc}), falling back to MI-GAN",
+                                flush=True,
+                            )
+                            return self._run_inpaint_migan(rgba_bytes, mask_bytes, width, height)
+                        raise
+                if eng == "auto" and self.catalog["inpaint_migan"] is not None:
+                    return self._run_inpaint_migan(rgba_bytes, mask_bytes, width, height)
+                raise RuntimeError("Big-LaMa model or CUDA PyTorch runtime unavailable")
+            if eng == "migan":
                 return self._run_inpaint_migan(rgba_bytes, mask_bytes, width, height)
-            raise RuntimeError("Big-LaMa model or CUDA PyTorch runtime unavailable")
-        if eng == "migan":
-            return self._run_inpaint_migan(rgba_bytes, mask_bytes, width, height)
-        raise ValueError(f"Unknown inpaint engine: {engine}")
+            raise ValueError(f"Unknown inpaint engine: {engine}")
 
     def run_upscale(self, rgba_bytes: bytes, width: int, height: int, target_scale: int = 2):
+        with self.infer_lock:
+            return self._run_upscale_locked(rgba_bytes, width, height, target_scale)
+
+    def _run_upscale_locked(self, rgba_bytes: bytes, width: int, height: int, target_scale: int = 2):
         path = self.catalog["upscale"]
         if path is None:
             raise RuntimeError("No upscale ONNX model found in models/")
-        sess, used = self._get_session("upscale", path)
-        in_name = sess.get_inputs()[0].name
-        out_name = sess.get_outputs()[0].name
 
         rgba_arr = np.frombuffer(rgba_bytes, dtype=np.uint8).reshape((height, width, 4))
         rgb = rgba_arr[:, :, :3].astype(np.float32) / 255.0
@@ -802,7 +1267,27 @@ class GpuModelRuntime:
             rgb = np.pad(rgb, ((0, ph - height), (0, pw - width), (0, 0)), mode="edge")
 
         inp = np.transpose(rgb, (2, 0, 1))[None, ...].astype(np.float32)
-        out = sess.run([out_name], {in_name: inp})[0]
+
+        def _exec_upscale():
+            sess, used = self._get_session("upscale", path)
+            in_name = sess.get_inputs()[0].name
+            out_name = sess.get_outputs()[0].name
+            run_opts = None
+            if ort is not None:
+                run_opts = ort.RunOptions()
+                run_opts.add_run_config_entry("memory.enable_memory_arena_shrinkage", "gpu:0")
+            out = sess.run([out_name], {in_name: inp}, run_options=run_opts)[0]
+            return out, used
+
+        try:
+            out, used = _exec_upscale()
+        except Exception as exc:
+            if not _is_oom_error(exc):
+                raise
+            print(f"[gpu-sidecar] Upscale hit VRAM limit ({exc}); reclaiming VRAM and retrying...", flush=True)
+            self.release_vram(keep_keys=(), close_workers=True)
+            out, used = _exec_upscale()
+
         pred = np.squeeze(out).astype(np.float32)
         if pred.ndim == 3 and pred.shape[0] == 3:
             pred = np.transpose(pred, (1, 2, 0))
@@ -841,6 +1326,19 @@ class GpuModelRuntime:
         out_rgba[:, :, :3] = rgb_out
         out_rgba[:, :, 3] = alpha_out
         return out_rgba.tobytes(), out_w, out_h, used
+
+    def run_relight(self, payload: dict):
+        if self.iclight is None:
+            raise RuntimeError("IC-Light model or CUDA PyTorch runtime unavailable")
+        with self.infer_lock:
+            try:
+                return self.iclight.relight(payload)
+            except Exception as exc:
+                if not _is_oom_error(exc):
+                    raise
+                print(f"[gpu-sidecar] IC-Light hit VRAM limit ({exc}); reclaiming VRAM and retrying...", flush=True)
+                self.release_vram(keep_keys=(), close_workers=True)
+                return self.iclight.relight(payload)
 
 
 def make_handler(token: str, runtime: GpuModelRuntime):
@@ -905,9 +1403,17 @@ def make_handler(token: str, runtime: GpuModelRuntime):
                 model_used = ""
                 infer_ms = None
                 if task == "cutout":
-                    model = str(data.get("model", "ben2")).lower()
-                    out, ow, oh, prov = runtime.run_cutout(rgba, width, height, model)
-                    model_used = model
+                    model = str(data.get("model", "birefnet-hr")).lower()
+                    crop_zoom = bool(data.get("cropZoom", True))
+                    decontaminate = bool(data.get("decontaminate", True))
+                    out, ow, oh, prov, model_used, infer_ms = runtime.run_cutout(
+                        rgba,
+                        width,
+                        height,
+                        model,
+                        crop_zoom=crop_zoom,
+                        decontaminate=decontaminate,
+                    )
                 elif task == "inpaint":
                     mask = base64.b64decode(data.get("maskBase64", ""))
                     if len(mask) != width * height:
@@ -933,7 +1439,7 @@ def make_handler(token: str, runtime: GpuModelRuntime):
                     if runtime.iclight is None:
                         self._send_json(503, {"error": "IC-Light model or CUDA PyTorch runtime unavailable"})
                         return
-                    out = runtime.iclight.relight(data)
+                    out = runtime.run_relight(data)
                     ow, oh, prov = width, height, "PyTorch-CUDA-ICLight"
                     model_used = "ic-light-sd15-fc"
 
@@ -953,8 +1459,13 @@ def make_handler(token: str, runtime: GpuModelRuntime):
                 self.send_header("Content-Length", str(len(out)))
                 self.end_headers()
                 self.wfile.write(out)
+            except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                return
             except Exception as exc:
-                self._send_json(500, {"error": str(exc)})
+                try:
+                    self._send_json(500, {"error": str(exc)})
+                except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                    return
 
         def address_string(self):
             return self.client_address[0]

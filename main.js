@@ -1,3 +1,11 @@
+import {
+  checkPlannerStatus,
+  analyzeImageWithDeepSeek,
+  applyAiPlanToSettings,
+  describeAiPlanActions,
+  getCachedAiPlan,
+  clearAiPlanCache,
+} from "./ai-planner.js";
 import { setupShadow, normalizeShadow, drawShadow } from "./shadow";
 import {
   setupCollage,
@@ -18,6 +26,7 @@ import {
   activeRelight,
   applyRelightSmart,
   clearRelightCache,
+  lastRelightEngine,
   resolveEnvColor,
 } from "./relight";
 import {
@@ -40,6 +49,7 @@ import {
   upscaleSource,
   upscaleSignature,
   loadUpscaleModel,
+  clearUpscaleCache,
 } from "./upscale";
 import { photoWarnings } from "./photo-check";
 import { decodePhoto } from "./decode.js";
@@ -264,6 +274,9 @@ import {
   cleanupSignature,
   cleanOriginal,
   applyCleanupAlpha,
+  needsCleanupAlpha,
+  splitCleanupRegions,
+  openRegionPicker,
   parseWhitelist,
   filterOcrRegions,
   mergeAutoRegions,
@@ -329,6 +342,15 @@ const cleanup = setupCleanup(
   () => decodePhoto(current.files[idx]),
   (canvas) => recognize(canvas),
   preview,
+  () => {
+    const d = capture();
+    return {
+      mode: d.mode,
+      bg: d.bg,
+      bgStyle: d.bgStyle,
+      transparent: d.seo.transparent && d.format !== "jpeg",
+    };
+  },
 );
 const weightControls = ["weightsGet", "weightsClear", "weightsFile"];
 let shownDevice = null;
@@ -446,13 +468,9 @@ fetchLocalModelManifest().then((entries) => {
   const totalMB = Math.round(
     entries.reduce((sum, e) => sum + e.bytes, 0) / 1048576,
   );
-  infoEl.textContent = `检测到本机 models/ 目录共 ${entries.length} 个可商用 ONNX 模型（约 ${totalMB} MB）：${entries.map((e) => e.file).join("、")}。点击下方按钮自动校验并缓存到浏览器，无需逐个挑选文件。`;
+  infoEl.textContent = `本机检测到 ${entries.length} 个离线模型（约 ${totalMB} MB）`;
   packEl.hidden = false;
-  $("models").hidden = false;
-  const summaryEl = $("models").querySelector("summary");
-  if (summaryEl) {
-    summaryEl.textContent = `本地 AI 模型包（本机就绪 ${entries.length} 个）`;
-  }
+  syncEngineBar?.();
 });
 if ($("localPackSync")) {
   $("localPackSync").onclick = async () => {
@@ -460,6 +478,8 @@ if ($("localPackSync")) {
     if (!localPackEntries.length || syncBtn.disabled) return;
     syncBtn.disabled = true;
     weightControls.forEach((id) => ($(id).disabled = true));
+    if ($("engineAction")) $("engineAction").disabled = true;
+    if ($("engineStatus")) $("engineStatus").textContent = "正在载入 Web 离线模型…";
     try {
       const gpu = detectedGpuCaps ?? (await detectGPU());
       const res = await syncLocalModels({
@@ -467,8 +487,9 @@ if ($("localPackSync")) {
         gpu,
         skipFp16WithoutGpu: !(gpu && gpu.f16),
         onProgress: ({ index, total, item, phase }) => {
-          $("weightsStatus").textContent =
-            `${phase === "fetch" ? "正在读取" : "正在缓存"} (${index}/${total})：${item.file}…`;
+          const msg = `${phase === "fetch" ? "读取" : "缓存"} (${index}/${total}) ${item.file}`;
+          $("weightsStatus").textContent = msg;
+          if ($("engineStatus")) $("engineStatus").textContent = msg;
         },
         loaders: {
           cutout: (file) => addWeights(file),
@@ -479,85 +500,399 @@ if ($("localPackSync")) {
       });
       await Promise.all([
         describeWeights(
-          `本机模型包已载入 ${res.loaded.length}/${res.total} 个` +
-            (res.failed.length ? `（${res.failed.length} 个跳过）` : "，全引擎就绪"),
+          `离线模型已载入 ${res.loaded.length}/${res.total} 个`,
         ),
         upscale.refreshModels?.(),
         cleanup.refreshModels?.(),
       ]);
+      autoSelectBestCutoutModel();
+      syncEngineBar?.();
       preview();
     } catch (err) {
-      $("weightsStatus").textContent = "一键载入失败：" + (err?.message || err);
+      $("weightsStatus").textContent = "载入失败：" + (err?.message || err);
+      syncEngineBar?.();
     } finally {
       syncBtn.disabled = false;
       weightControls.forEach((id) => ($(id).disabled = false));
+      if ($("engineAction")) $("engineAction").disabled = false;
     }
   };
 }
 describeWeights();
+
+const ENGINE_MODE_KEY = "pic-studio.engine-mode.v1";
+const CUTOUT_PRIORITY = [
+  "birefnet-hr",
+  "ben2",
+  "birefnet",
+  "isnet",
+  "u2net",
+  "rmbg",
+  "lite",
+];
+
+function pickBestCutoutModel() {
+  for (const m of CUTOUT_PRIORITY) {
+    if (modelReady(m)) return m;
+  }
+  return "lite";
+}
+
+function resolveActiveCutoutModel(requested) {
+  if (requested && modelReady(requested)) return requested;
+  return pickBestCutoutModel();
+}
+
+function autoSelectBestCutoutModel() {
+  const best = pickBestCutoutModel();
+  if ($("net") && $("net").value !== best) {
+    $("net").value = best;
+  }
+  return best;
+}
+
+function loadEngineModePreference() {
+  try {
+    return globalThis.localStorage?.getItem(ENGINE_MODE_KEY) === "web"
+      ? "web"
+      : "local";
+  } catch {
+    return "local";
+  }
+}
+
+function saveEngineModePreference(mode) {
+  try {
+    globalThis.localStorage?.setItem(ENGINE_MODE_KEY, mode);
+  } catch {
+    // ignore private storage restrictions
+  }
+}
+
+let syncEngineBar = null;
 {
   const onEl = $("gpuBridgeOn");
   const urlEl = $("gpuBridgeUrl");
   const testBtn = $("gpuBridgeTest");
   const badgeEl = $("gpuBridgeBadge");
   const statusEl = $("gpuBridgeStatus");
-  if (onEl && urlEl && testBtn) {
-    const syncBridgeUI = (st) => {
-      const cfg = getBridgeConfig();
-      onEl.checked = cfg.enabled;
-      urlEl.value = cfg.endpoint;
-      if (!cfg.enabled) {
+  const localBtn = $("engineLocal");
+  const webBtn = $("engineWeb");
+  const dotEl = $("engineDot");
+  const engineStatusEl = $("engineStatus");
+  const actionBtn = $("engineAction");
+
+  const renderBridgeAndEngineUI = (st = getBridgeStatus()) => {
+    const cfg = getBridgeConfig();
+    if (onEl) onEl.checked = cfg.enabled;
+    if (urlEl) urlEl.value = cfg.endpoint;
+    if (localBtn && webBtn) {
+      localBtn.classList.toggle("active", cfg.enabled);
+      webBtn.classList.toggle("active", !cfg.enabled);
+    }
+
+    if (!cfg.enabled) {
+      if (badgeEl) {
         badgeEl.className = "license-badge";
-        badgeEl.textContent = "未启用";
-        statusEl.textContent = "未开启（当前使用浏览器本地引擎）";
-        return;
+        badgeEl.textContent = "Web 模式";
       }
-      if (st?.ok) {
+      if (statusEl) statusEl.textContent = "已切换为浏览器本地运行";
+      if (dotEl) dotEl.dataset.state = "web";
+      const bestWeb = pickBestCutoutModel();
+      const labelMap = {
+        "birefnet-hr": "BiRefNet-HR 2K",
+        ben2: "BEN2",
+        birefnet: "BiRefNet",
+        isnet: "IS-Net",
+        u2net: "U²-Net",
+        rmbg: "RMBG-1.4",
+        lite: "轻量内置",
+      };
+      if (engineStatusEl) {
+        engineStatusEl.textContent = `Web 模式 · 当前 ${labelMap[bestWeb] || bestWeb}`;
+      }
+      if (actionBtn) {
+        const canSyncPack = localPackEntries.length > 0 && bestWeb === "lite";
+        actionBtn.hidden = !canSyncPack;
+        if (canSyncPack) {
+          actionBtn.textContent = "加载高清模型";
+          actionBtn.onclick = () => $("localPackSync")?.click();
+        }
+      }
+      return;
+    }
+
+    if (st?.ok) {
+      if (badgeEl) {
         badgeEl.className = "license-badge commercial";
         badgeEl.textContent = st.provider?.includes("CUDA")
           ? "CUDA 已连接"
           : "已连接";
-        const cutouts = (st.models?.cutout || []).join(" / ") || "无";
-        statusEl.textContent = `已连接 ${st.device}（${st.latencyMs}ms）· 抠图：${cutouts} · 支持：${(st.capabilities || []).join(", ")}`;
-      } else {
+      }
+      const gpuName = (st.device || "本地 GPU")
+        .replace(/^NVIDIA\s+GeForce\s+/i, "")
+        .replace(/\s*\([^)]*\)\s*/g, "")
+        .trim();
+      const feats = [];
+      if (st.models?.cutout?.length) {
+        const primary = st.models.cutout[0];
+        const shortName = {
+          "birefnet-hr": "BiRefNet-HR 2K",
+          ben2: "BEN2",
+          birefnet: "BiRefNet",
+          isnet: "IS-Net",
+        }[primary];
+        feats.push(shortName || primary.toUpperCase());
+      }
+      if (st.capabilities?.includes("inpaint")) feats.push("LaMa");
+      if (st.capabilities?.includes("relight")) feats.push("IC-Light");
+      if (statusEl) {
+        statusEl.textContent = `${st.device} (${st.latencyMs}ms) · ${feats.join(" / ")}`;
+      }
+      if (dotEl) dotEl.dataset.state = "online";
+      if (engineStatusEl) {
+        engineStatusEl.textContent = `${gpuName} 就绪 · ${feats.join(" / ") || "最佳模型"}`;
+      }
+      if (actionBtn) actionBtn.hidden = true;
+    } else {
+      if (badgeEl) {
         badgeEl.className = "license-badge noncommercial";
-        badgeEl.textContent = "离线";
-        statusEl.textContent = `未连上 ${cfg.endpoint}（${st?.reason || "请先启动 start-3090-sidecar.ps1"}），将自动回退浏览器本地引擎`;
+        badgeEl.textContent = "未连接";
+      }
+      if (statusEl) {
+        statusEl.textContent = `未连上 ${cfg.endpoint}，已自动回退 Web 版`;
+      }
+      if (dotEl) dotEl.dataset.state = "offline";
+      if (engineStatusEl) {
+        engineStatusEl.textContent = "本地服务未启动 · 已自动回退 Web 版";
+      }
+      if (actionBtn) {
+        actionBtn.hidden = false;
+        actionBtn.textContent = "重连";
+        actionBtn.onclick = () => probeAndApply(true, true);
+      }
+    }
+  };
+  syncEngineBar = () => renderBridgeAndEngineUI(getBridgeStatus());
+
+  const clearAllEngineCaches = () => {
+    resetCutoutCache();
+    clearRelightCache();
+    clearUpscaleCache();
+    inpaintCache = new WeakMap();
+  };
+
+  const probeAndApply = async (enabled, shouldPreview = false) => {
+    const endpoint = urlEl?.value || getBridgeConfig().endpoint;
+    saveEngineModePreference(enabled ? "local" : "web");
+    setBridgeConfig({ enabled, endpoint });
+    if (!enabled) {
+      clearAllEngineCaches();
+      autoSelectBestCutoutModel();
+      renderBridgeAndEngineUI(null);
+      if (shouldPreview) preview();
+      return;
+    }
+    if (testBtn) testBtn.disabled = true;
+    if (dotEl) dotEl.dataset.state = "loading";
+    if (engineStatusEl) engineStatusEl.textContent = "正在连接本机 3090 服务…";
+    if (actionBtn) actionBtn.hidden = true;
+    try {
+      const st = await refreshBridgeStatus();
+      clearAllEngineCaches();
+      autoSelectBestCutoutModel();
+      renderBridgeAndEngineUI(st);
+      if (shouldPreview) preview();
+    } finally {
+      if (testBtn) testBtn.disabled = false;
+    }
+  };
+
+  if (localBtn) {
+    localBtn.onclick = () => {
+      if (!getBridgeConfig().enabled || !getBridgeStatus()?.ok) {
+        probeAndApply(true, true);
       }
     };
-    const probeAndApply = async (shouldPreview = false) => {
-      setBridgeConfig({ enabled: onEl.checked, endpoint: urlEl.value });
-      if (!onEl.checked) {
-        syncBridgeUI(null);
-        resetCutoutCache();
-        clearRelightCache();
-        if (shouldPreview) preview();
-        return;
-      }
-      testBtn.disabled = true;
-      statusEl.textContent = "正在探测本机 GPU Sidecar…";
-      try {
-        const st = await refreshBridgeStatus();
-        syncBridgeUI(st);
-        resetCutoutCache();
-        clearRelightCache();
-        if (shouldPreview) preview();
-      } finally {
-        testBtn.disabled = false;
+  }
+  if (webBtn) {
+    webBtn.onclick = () => {
+      if (getBridgeConfig().enabled) {
+        probeAndApply(false, true);
       }
     };
-    onEl.onchange = () => probeAndApply(true);
-    testBtn.onclick = () => probeAndApply(true);
+  }
+  if (onEl) onEl.onchange = () => probeAndApply(onEl.checked, true);
+  if (testBtn) testBtn.onclick = () => probeAndApply(true, true);
+  if (urlEl) {
     urlEl.onchange = () => {
       setBridgeConfig({ endpoint: urlEl.value });
-      if (onEl.checked) probeAndApply(true);
+      if (getBridgeConfig().enabled) probeAndApply(true, true);
     };
-    if (getBridgeConfig().enabled) {
-      probeAndApply(false);
-    } else {
-      syncBridgeUI(getBridgeStatus());
-    }
   }
+
+  // Default to local 3090 best-model mode unless user explicitly switched to Web.
+  const initialMode = loadEngineModePreference();
+  probeAndApply(initialMode === "local", false).then(() => {
+    if (current) preview();
+  });
+}
+
+const AI_PLANNER_PREF_KEY = "pic-ai-planner-auto";
+let aiPlannerAvailable = false;
+let aiPlannerAuto = false;
+const dismissedAiPlans = new WeakSet();
+const forcedAiPlans = new WeakSet();
+
+function loadAiPlannerAutoPref() {
+  try {
+    const saved = localStorage.getItem(AI_PLANNER_PREF_KEY);
+    if (saved === "0") return false;
+    if (saved === "1") return true;
+  } catch {
+    // ignore storage failures
+  }
+  return true;
+}
+
+function saveAiPlannerAutoPref(enabled) {
+  try {
+    localStorage.setItem(AI_PLANNER_PREF_KEY, enabled ? "1" : "0");
+  } catch {
+    // ignore
+  }
+}
+
+function shouldApplyAiPlan(file) {
+  if (!file || !aiPlannerAvailable) return false;
+  if (overrides.has(file) || dismissedAiPlans.has(file)) return false;
+  return aiPlannerAuto || forcedAiPlans.has(file);
+}
+
+function renderAiPlanBar(file, isOriginal = false) {
+  const bar = $("aiPlanBar");
+  const summaryEl = $("aiPlanSummary");
+  if (!bar || !summaryEl) return;
+  if (!file || isOriginal || draft || overrides.has(file) || !shouldApplyAiPlan(file)) {
+    bar.hidden = true;
+    return;
+  }
+  const plan = getCachedAiPlan(file);
+  if (!plan) {
+    bar.hidden = true;
+    return;
+  }
+  const actions = describeAiPlanActions(plan);
+  const tail = actions.length ? `（${actions.join(" · ")}）` : "";
+  summaryEl.textContent = `${plan.summary}${tail}`;
+  summaryEl.title = `${plan.summary}${tail}`;
+  bar.hidden = false;
+}
+
+function setupAiPlanner() {
+  const toggleEl = $("aiPlanAuto");
+  const stateEl = $("aiPlanState");
+  const analyzeBtn = $("aiAnalyze");
+  const rerunBtn = $("aiPlanRerun");
+  const dismissBtn = $("aiPlanDismiss");
+
+  const syncUi = () => {
+    if (toggleEl) {
+      toggleEl.disabled = !aiPlannerAvailable;
+      toggleEl.checked = aiPlannerAvailable && aiPlannerAuto;
+    }
+    if (stateEl) {
+      stateEl.dataset.state = aiPlannerAvailable
+        ? aiPlannerAuto
+          ? "ready"
+          : "off"
+        : "off";
+      stateEl.textContent = !aiPlannerAvailable
+        ? "未配置 API Key"
+        : aiPlannerAuto
+          ? "V4.1 Flash 自动"
+          : "V4.1 Flash 手动";
+    }
+    if (analyzeBtn) {
+      analyzeBtn.disabled = !aiPlannerAvailable;
+    }
+  };
+
+  if (toggleEl) {
+    toggleEl.onchange = () => {
+      aiPlannerAuto = !!toggleEl.checked;
+      saveAiPlannerAutoPref(aiPlannerAuto);
+      syncUi();
+      if (current) preview();
+    };
+  }
+
+  const runForCurrent = async (force = true) => {
+    if (!current || !aiPlannerAvailable) return;
+    const file = current.files[idx];
+    if (!file) return;
+    dismissedAiPlans.delete(file);
+    if (force) clearAiPlanCache(file);
+    if (draft) {
+      const token = beginProcessing(
+        "正在调用 DeepSeek 视觉分析…",
+        "DeepSeek V4.1 Flash 分析最佳处理方案 · 已锁定操作",
+        { delayMs: 0 },
+      );
+      try {
+        const rawImg = await decodePhoto(file);
+        const cur = capture();
+        const plan = await analyzeImageWithDeepSeek(
+          file,
+          rawImg,
+          {
+            targetSize: +cur.size,
+            sku: current.data?.SKU || current.name,
+            title: current.data?.Name || current.data?.Title || "",
+            bg: cur.bg,
+            bgStyle: cur.bgStyle,
+          },
+          { force: true },
+        );
+        populate(applyAiPlanToSettings(cur, plan));
+      } catch (err) {
+        show("DeepSeek 分析失败", err.message);
+      } finally {
+        endProcessing(token);
+      }
+      preview();
+      return;
+    }
+    forcedAiPlans.add(file);
+    if (overrides.has(file)) {
+      overrides.delete(file);
+      invalidate(file);
+    }
+    preview();
+  };
+
+  if (analyzeBtn) analyzeBtn.onclick = () => runForCurrent(true);
+  if (rerunBtn) rerunBtn.onclick = () => runForCurrent(true);
+  if (dismissBtn) {
+    dismissBtn.onclick = () => {
+      if (!current) return;
+      const file = current.files[idx];
+      if (!file) return;
+      dismissedAiPlans.add(file);
+      forcedAiPlans.delete(file);
+      renderAiPlanBar(file, true);
+      preview();
+    };
+  }
+
+  checkPlannerStatus().then((st) => {
+    aiPlannerAvailable = !!st.available;
+    aiPlannerAuto = aiPlannerAvailable && loadAiPlannerAutoPref();
+    syncUi();
+    if (aiPlannerAvailable && aiPlannerAuto && current) {
+      preview();
+    }
+  });
 }
 let mask = [];
 function capture() {
@@ -673,6 +1008,7 @@ $("logo").onchange = async () => {
 function populate(value) {
   const data = normalize(value);
   for (const k of keys) $(k).value = data[k];
+  if ($("scaleVal")) $("scaleVal").value = data.scale + "%";
   bg = data.bg;
   $("bgStyle").value = data.bgStyle;
   $("cover").checked = data.cover;
@@ -719,10 +1055,9 @@ setupTemplates(
   $("templates"),
   capture,
   (settings) => {
-    const safe =
-      isAI(settings) && !modelReady(settings.model)
-        ? { ...settings, model: "lite" }
-        : settings;
+    const safe = isAI(settings)
+      ? { ...settings, model: pickBestCutoutModel() }
+      : settings;
     apply(safe);
   },
   (name, settings) => getPresets.save(name, settings),
@@ -738,7 +1073,7 @@ const diagnostics = new WeakMap();
 const cutoutKeys = new WeakMap();
 const autoOcrRaw = new WeakMap();
 const autoOcrFiltered = new WeakMap();
-const inpaintCache = new WeakMap();
+let inpaintCache = new WeakMap();
 
 async function detectAutoTextRegions(file, img, whitelist) {
   const key = parseWhitelist(whitelist).join(",");
@@ -788,8 +1123,9 @@ async function resolveCleanup(file, img, cleanupConfig) {
 
 function cutoutKeyFor(file, cleanupConfig, extraSig = "") {
   const baseSig = cleanupSignature(cleanupConfig);
+  const { inpaintRegions: aiRegions } = splitCleanupRegions(cleanupConfig);
   const inpaintSig =
-    baseSig && cleanupConfig?.inpaintMode === "smart"
+    baseSig && aiRegions.length
       ? `${baseSig}|m:${getInpaintModelVersion()}`
       : baseSig;
   const sig = extraSig ? `${inpaintSig}|up:${extraSig}` : inpaintSig;
@@ -803,24 +1139,34 @@ function cutoutKeyFor(file, cleanupConfig, extraSig = "") {
   return map.get(sig);
 }
 
-async function buildCleanedSource(file, originalImage, effectiveCleanup) {
+async function buildCleanedSource(
+  file,
+  originalImage,
+  effectiveCleanup,
+  canvasBg = "",
+) {
   if (!activeCleanup(effectiveCleanup)) {
     return { canvas: originalImage, cached: false };
   }
-  const hasEnabledRegions = effectiveCleanup.regions.some((r) => r.enabled);
-  if (effectiveCleanup.inpaintMode === "smart" && hasEnabledRegions) {
-    const key = `${cleanupSignature(effectiveCleanup)}|m:${getInpaintModelVersion()}`;
+  const { bgRegions, inpaintRegions: aiRegions } =
+    splitCleanupRegions(effectiveCleanup);
+  if (aiRegions.length) {
+    const key = `${cleanupSignature(effectiveCleanup)}|bg:${canvasBg}|m:${getInpaintModelVersion()}`;
     let map = inpaintCache.get(file);
     if (map?.has(key)) {
       return { canvas: map.get(key), cached: true };
     }
-    const base = cleanOriginal(originalImage, {
-      ...effectiveCleanup,
-      regions: [],
-    });
+    const base = cleanOriginal(
+      originalImage,
+      {
+        ...effectiveCleanup,
+        regions: bgRegions,
+      },
+      { canvasBg },
+    );
     let repaired;
     try {
-      repaired = await inpaintRegions(base, effectiveCleanup.regions, {
+      repaired = await inpaintRegions(base, aiRegions, {
         crop: effectiveCleanup.crop,
         normalized: true,
         featherPx: 4,
@@ -844,24 +1190,159 @@ async function buildCleanedSource(file, originalImage, effectiveCleanup) {
     return { canvas: repaired, cached: true };
   }
   return {
-    canvas: cleanOriginal(originalImage, effectiveCleanup),
+    canvas: cleanOriginal(originalImage, effectiveCleanup, { canvasBg }),
     cached: false,
   };
 }
+const CUTOUT_MODEL_LABELS = {
+  "birefnet-hr": "BiRefNet-HR 2K",
+  ben2: "BEN2",
+  birefnet: "BiRefNet",
+  isnet: "IS-Net",
+  u2net: "U²-Net",
+  rmbg: "RMBG-1.4",
+  lite: "U²-NetP 轻量",
+};
+const PROCESSING_LOCK_SELECTOR =
+  "header,main>aside:first-child,.workspace nav,.workspace .tools,.workspace footer,#singleBar,#rules";
+const processingLockedEls = new Set();
+let activeProcessingToken = 0;
+let processingTimer = 0;
+let processingVisible = false;
+
+function applyProcessingOverlay(text, sub) {
+  if ($("stageBusyText") && text) $("stageBusyText").textContent = text;
+  if ($("stageBusySub")) {
+    $("stageBusySub").textContent = sub || "处理完成前已暂时锁定操作";
+  }
+  if ($("busy") && text) {
+    $("busy").textContent = text;
+    $("busy").hidden = false;
+  }
+  if (!processingVisible) {
+    processingVisible = true;
+    if ($("stageBusy")) $("stageBusy").hidden = false;
+    document.body.classList.add("is-processing");
+    for (const el of document.querySelectorAll(PROCESSING_LOCK_SELECTOR)) {
+      if (!el.inert) {
+        el.inert = true;
+        processingLockedEls.add(el);
+      }
+    }
+  }
+}
+
+function beginProcessing(text, sub, { delayMs = 90 } = {}) {
+  const token = ++activeProcessingToken;
+  clearTimeout(processingTimer);
+  if ($("stageBusyText") && text) $("stageBusyText").textContent = text;
+  if ($("stageBusySub")) {
+    $("stageBusySub").textContent = sub || "处理完成前已暂时锁定操作";
+  }
+  if (delayMs <= 0) {
+    applyProcessingOverlay(text, sub);
+  } else {
+    processingTimer = setTimeout(() => {
+      if (token === activeProcessingToken) applyProcessingOverlay(text, sub);
+    }, delayMs);
+  }
+  return token;
+}
+
+function updateProcessing(token, text, sub) {
+  if (token !== activeProcessingToken) return;
+  if (processingVisible) {
+    applyProcessingOverlay(text, sub);
+  } else {
+    if ($("stageBusyText") && text) $("stageBusyText").textContent = text;
+    if ($("stageBusySub")) {
+      $("stageBusySub").textContent = sub || "处理完成前已暂时锁定操作";
+    }
+    if ($("busy") && text) $("busy").textContent = text;
+  }
+}
+
+function endProcessing(token) {
+  if (token !== activeProcessingToken) return;
+  clearTimeout(processingTimer);
+  processingTimer = 0;
+  processingVisible = false;
+  if ($("stageBusy")) $("stageBusy").hidden = true;
+  if ($("busy")) $("busy").hidden = true;
+  document.body.classList.remove("is-processing");
+  for (const el of processingLockedEls) el.inert = false;
+  processingLockedEls.clear();
+}
+
 async function render(
   p,
   i,
   d,
-  { raw = false, base = false, cleanedOnly = false, boxes = {} } = {},
+  {
+    raw = false,
+    base = false,
+    cleanedOnly = false,
+    boxes = {},
+    onProgress = null,
+    skipAiPlan = false,
+    metaOut = null,
+  } = {},
 ) {
+  const report = (text, sub) => {
+    if (onProgress) onProgress(text, sub);
+  };
+  const usingLocal = getBridgeConfig().enabled && getBridgeStatus()?.ok;
   const file = p.files[i];
   const originalImage = await decodePhoto(file);
+  if (!raw && !cleanedOnly && !skipAiPlan && !draft && shouldApplyAiPlan(file)) {
+    const cachedPlan = getCachedAiPlan(file);
+    if (!cachedPlan) {
+      report(
+        "正在调用 DeepSeek 视觉分析…",
+        "DeepSeek V4.1 Flash 分析最佳处理方案 · 已锁定操作",
+      );
+    }
+    try {
+      const plan =
+        cachedPlan ||
+        (await analyzeImageWithDeepSeek(file, originalImage, {
+          targetSize: +d.size,
+          sku: p.data?.SKU || p.name,
+          title: p.data?.Name || p.data?.Title || "",
+          bg: d.bg,
+          bgStyle: d.bgStyle,
+        }));
+      if (plan) {
+        d = applyAiPlanToSettings(d, plan);
+        if (metaOut) {
+          metaOut.plan = plan;
+          metaOut.effective = d;
+        }
+      }
+    } catch (err) {
+      console.warn("[Pic] DeepSeek 分析降级跳过:", err?.message || err);
+    }
+  }
+  if (!raw && d.cleanup?.autoText) {
+    report("正在自动识别文字…", "OCR 区域检测 · 已锁定操作");
+  }
   const effectiveCleanup = !raw
     ? await resolveCleanup(file, originalImage, d.cleanup)
     : d.cleanup;
   const hasCleanup = !raw && activeCleanup(effectiveCleanup);
+  if (hasCleanup) {
+    const { inpaintRegions } = splitCleanupRegions(effectiveCleanup);
+    if (inpaintRegions.length > 0) {
+      report(
+        "正在 AI 擦除修复…",
+        usingLocal ? "RTX 3090 Big-LaMa · 已锁定操作" : "本地修复模型 · 已锁定操作",
+      );
+    } else {
+      report("正在移除选定区域…", "背景色填充 · 已锁定操作");
+    }
+  }
   const { canvas: cleanedSource, cached: cleanedCached } = hasCleanup
-    ? await buildCleanedSource(file, originalImage, effectiveCleanup)
+    ? await buildCleanedSource(file, originalImage, effectiveCleanup, d.bg)
     : { canvas: originalImage, cached: false };
   const s = +d.size;
   const effectiveUpscale = normalizeUpscale(d.upscale);
@@ -882,6 +1363,12 @@ async function render(
     const cleanH = cleanedSource.naturalHeight || cleanedSource.height;
     const doUpscale =
       !raw && shouldUpscale(cleanW, cleanH, s, effectiveUpscale.mode);
+    if (doUpscale) {
+      report(
+        "正在 2× 超分增强…",
+        usingLocal ? "RTX 3090 Real-ESRGAN · 已锁定操作" : "浏览器超分 · 已锁定操作",
+      );
+    }
     const workingSource = doUpscale
       ? await upscaleSource(
           cleanedSource,
@@ -891,16 +1378,25 @@ async function render(
         )
       : cleanedSource;
     const upscaleSig = doUpscale ? upscaleSignature(effectiveUpscale, s) : "";
-    const img =
-      !raw && (base || d.workflow.includes("subject")) && isAI(d)
-        ? await cutout(
-            cutoutKeyFor(file, effectiveCleanup, upscaleSig),
-            d.mode === "kit",
-            d.hd,
-            workingSource,
-            d.model,
-          )
-        : workingSource;
+    const willCutout =
+      !raw && (base || d.workflow.includes("subject")) && isAI(d);
+    if (willCutout) {
+      const activeM = resolveActiveCutoutModel(d.model);
+      const mLabel = CUTOUT_MODEL_LABELS[activeM] || activeM;
+      report(
+        "正在 AI 抠图…",
+        `${usingLocal ? "RTX 3090" : "Web"} · ${mLabel} · 已锁定操作`,
+      );
+    }
+    const img = willCutout
+      ? await cutout(
+          cutoutKeyFor(file, effectiveCleanup, upscaleSig),
+          d.mode === "kit",
+          d.hd,
+          workingSource,
+          resolveActiveCutoutModel(d.model),
+        )
+      : workingSource;
     const factor =
       (s * (raw ? 1 : d.scale / 100)) / Math.max(img.width, img.height);
     const w = Math.max(1, Math.round(img.width * factor)),
@@ -978,8 +1474,10 @@ async function render(
     async function prepare(width, height) {
       const temp = surface(img, width, height, d);
       const t = temp.getContext("2d", { willReadFrequently: true });
-      if (hasCleanup && d.mode !== "keep")
-        applyCleanupAlpha(t, width, height, effectiveCleanup);
+      if (hasCleanup && needsCleanupAlpha(effectiveCleanup, d.mode))
+        applyCleanupAlpha(t, width, height, effectiveCleanup, {
+          keepMode: d.mode === "keep",
+        });
       if (d.mask.length) applyMask(t, workingSource, d.mask);
       if (d.defringe.strength > 0) {
         const pixels = t.getImageData(0, 0, width, height);
@@ -992,6 +1490,16 @@ async function render(
         if (warning) warnings.push(warning);
       }
       if (activeRelight(d.relight)) {
+        // Multi-part / fine-wire kits (springs, screws, dense hardware) lose razor-sharp
+        // 1-2px geometry inside SD1.5 IC-Light's 576px VAE latent space; use pixel-exact
+        // native-resolution 2.5D studio relight instead.
+        const forceLocal25D = d.mode === "kit";
+        report(
+          "正在重打光…",
+          usingLocal && !forceLocal25D
+            ? "RTX 3090 IC-Light · 已锁定操作"
+            : "原生像素 2.5D 棚拍光影 · 已锁定操作",
+        );
         const pixels = t.getImageData(0, 0, width, height);
         await applyRelightSmart(
           pixels.data,
@@ -999,6 +1507,7 @@ async function render(
           height,
           d.relight,
           resolveEnvColor(d.bg, d.bgStyle),
+          { forceLocal25D },
         );
         t.putImageData(pixels, 0, 0);
       }
@@ -1029,7 +1538,12 @@ async function render(
             if (isCurrent) {
               srcClean = cleanedSource;
             } else if (srcHasCleanup) {
-              const built = await buildCleanedSource(file, srcOrig, srcCleanup);
+              const built = await buildCleanedSource(
+                file,
+                srcOrig,
+                srcCleanup,
+                d.bg,
+              );
               srcClean = built.canvas;
               if (!built.cached && srcClean !== srcOrig)
                 extraCleaned.push(srcClean);
@@ -1060,7 +1574,7 @@ async function render(
                     d.mode === "kit",
                     d.hd,
                     srcWork,
-                    d.model,
+                    resolveActiveCutoutModel(d.model),
                   )
                 : srcWork;
             const ratio = Math.min(
@@ -1071,8 +1585,10 @@ async function render(
             const th = Math.max(1, Math.round(srcImg.height * ratio));
             let temp = surface(srcImg, tw, th, d);
             let t = temp.getContext("2d", { willReadFrequently: true });
-            if (srcHasCleanup && d.mode !== "keep")
-              applyCleanupAlpha(t, tw, th, srcCleanup);
+            if (srcHasCleanup && needsCleanupAlpha(srcCleanup, d.mode))
+              applyCleanupAlpha(t, tw, th, srcCleanup, {
+                keepMode: d.mode === "keep",
+              });
             if (isCurrent && d.mask.length) applyMask(t, srcWork, d.mask);
             if (d.defringe.strength > 0) {
               const pixels = t.getImageData(0, 0, tw, th);
@@ -1242,7 +1758,7 @@ async function render(
         activeEnhance(d.enhance) ||
         d.defringe.strength > 0 ||
         activeRelight(d.relight) ||
-        (hasCleanup && d.mode !== "keep")
+        (hasCleanup && needsCleanupAlpha(effectiveCleanup, d.mode))
       ) {
         const temp = await prepare(
           Math.max(1, Math.round(rect[2])),
@@ -1401,8 +1917,17 @@ function finish(save) {
 }
 $("accept").onclick = () => finish(true);
 $("discard").onclick = () => finish(false);
-$("single").onclick = () =>
-  begin({ p: current, i: idx, d: lookup(current, idx)?.settings || capture() });
+$("single").onclick = () => {
+  const file = current.files[idx];
+  const baseD = lookup(current, idx)?.settings || capture();
+  const activePlan =
+    shouldApplyAiPlan(file) ? getCachedAiPlan(file) : null;
+  begin({
+    p: current,
+    i: idx,
+    d: activePlan ? applyAiPlanToSettings(baseD, activePlan) : baseD,
+  });
+};
 $("restore").onclick = () => {
   overrides.delete(current.files[idx]);
   invalidate(current.files[idx]);
@@ -1577,12 +2102,17 @@ $("paint").onclick = async () => {
     file = current.files[idx],
     d = capture();
   $("paint").disabled = true;
+  const paintToken = beginProcessing(
+    "正在准备蒙版编辑…",
+    "加载抠图与清理结果 · 已锁定操作",
+    { delayMs: 90 },
+  );
   try {
     const rawImg = await decodePhoto(file),
       effectiveCleanup = await resolveCleanup(file, rawImg, d.cleanup),
       hasCleanup = activeCleanup(effectiveCleanup),
       built = hasCleanup
-        ? await buildCleanedSource(file, rawImg, effectiveCleanup)
+        ? await buildCleanedSource(file, rawImg, effectiveCleanup, d.bg)
         : { canvas: rawImg, cached: false },
       cleanedImg = built.canvas,
       effectiveUpscale = normalizeUpscale(d.upscale),
@@ -1612,9 +2142,10 @@ $("paint").onclick = async () => {
             d.mode === "kit",
             d.hd,
             img,
-            d.model,
+            resolveActiveCutoutModel(d.model),
           )
         : img;
+    endProcessing(paintToken);
     if (draft !== target) {
       if (!built.cached && cleanedImg !== rawImg) cleanedImg.width = 0;
       return;
@@ -1623,8 +2154,10 @@ $("paint").onclick = async () => {
       w = Math.max(1, Math.round(k * img.width)),
       h = Math.max(1, Math.round(k * img.height));
     const processed = surface(result, w, h, d);
-    if (hasCleanup && d.mode !== "keep")
-      applyCleanupAlpha(processed.getContext("2d"), w, h, effectiveCleanup);
+    if (hasCleanup && needsCleanupAlpha(effectiveCleanup, d.mode))
+      applyCleanupAlpha(processed.getContext("2d"), w, h, effectiveCleanup, {
+        keepMode: d.mode === "keep",
+      });
     const strokes = await editMask(
       surface(img, w, h, { mode: "keep" }),
       processed,
@@ -1638,7 +2171,34 @@ $("paint").onclick = async () => {
   } catch (e) {
     show("蒙版编辑失败", e.message);
   } finally {
+    endProcessing(paintToken);
     $("paint").disabled = false;
+  }
+};
+$("eraseBox").onclick = async () => {
+  if (!draft) $("single").click();
+  const target = draft,
+    file = current.files[idx],
+    d = capture();
+  $("eraseBox").disabled = true;
+  try {
+    const rawImg = await decodePhoto(file);
+    if (draft !== target) return;
+    const updated = await openRegionPicker(rawImg, d.cleanup.regions, {
+      mode: d.mode,
+      bg: d.bg,
+      bgStyle: d.bgStyle,
+      transparent: d.seo.transparent && d.format !== "jpeg",
+      defaultFill: "bg",
+    });
+    if (updated && target === draft) {
+      cleanup.set({ ...d.cleanup, regions: updated });
+      preview();
+    }
+  } catch (e) {
+    show("框选消除失败", e.message);
+  } finally {
+    $("eraseBox").disabled = false;
   }
 };
 $("scanAll").onclick = () => {
@@ -1691,18 +2251,27 @@ async function preview() {
           ? "导出预设 · " + preset.name
           : "默认方案";
     const boxes = {},
+      metaOut = {},
       d = routed ? normalize(preset.settings) : capture();
-    $("modelOption").hidden = $("edgeOption").hidden;
-    $("models").hidden =
-      !isAI(d) && $("edgeOption").hidden && !localPackEntries.length;
-    if (isAI(d) && !modelReady(d.model)) $("models").open = true;
+    const curFile = current.files[idx];
+    const willAnalyzeAi =
+      !original && !draft && shouldApplyAiPlan(curFile) && !getCachedAiPlan(curFile);
+    if ($("scaleVal")) $("scaleVal").value = val("scale") + "%";
     const aiBusy = isAI(d) && d.workflow.includes("subject");
     const autoTextBusy = !!d.cleanup?.autoText;
+    const { bgRegions, inpaintRegions: aiCleanupRegions } =
+      splitCleanupRegions(d.cleanup);
     const smartInpaintBusy =
-      d.cleanup?.inpaintMode === "smart" &&
-      (autoTextBusy || d.cleanup.regions.some((r) => r.enabled));
+      aiCleanupRegions.length > 0 ||
+      (autoTextBusy && d.cleanup?.inpaintMode === "smart");
     const upscaleBusy = d.upscale?.mode && d.upscale.mode !== "off";
+    if ($("eraseBox")) {
+      const boxCount = (d.cleanup?.regions || []).filter((r) => r.enabled).length;
+      $("eraseBox").textContent = boxCount ? `框选消除 (${boxCount})` : "框选消除";
+    }
+    const relightBusy = activeRelight(d.relight);
     const busyLabels = [
+      willAnalyzeAi ? "DeepSeek 分析" : null,
       smartInpaintBusy
         ? "智能修复"
         : autoTextBusy
@@ -1710,56 +2279,133 @@ async function preview() {
           : null,
       upscaleBusy && "2× 超分",
       aiBusy && "AI 抠图",
+      relightBusy && "AI 重打光",
     ].filter(Boolean);
-    $("busy").textContent = busyLabels.length
-      ? busyLabels.join("、") + "中…"
-      : "AI 抠图中…";
-    $("busy").hidden = original || !busyLabels.length;
-    const next = previewQueue.then(() => {
-      if (v === version)
-        return render(current, idx, d, { raw: original, boxes });
-    });
-    previewQueue = next.then(
-      () => {},
-      () => {},
-    );
-    const c = await next;
-    if (v !== version) {
-      if (c) c.width = 0;
-      return;
+    const initialBusyText = willAnalyzeAi
+      ? "正在调用 DeepSeek 视觉分析…"
+      : busyLabels.length
+        ? busyLabels.join("、") + "中…"
+        : "正在处理…";
+    const usingLocalPreview =
+      getBridgeConfig().enabled && getBridgeStatus()?.ok;
+    const initialBusySub = willAnalyzeAi
+      ? "DeepSeek V4.1 Flash 分析最佳处理方案 · 已锁定操作"
+      : usingLocalPreview
+        ? "RTX 3090 加速中 · 处理完成前已锁定操作"
+        : "处理完成前已暂时锁定操作";
+    let procToken = 0;
+    if (!original && willAnalyzeAi) {
+      procToken = beginProcessing(initialBusyText, initialBusySub, {
+        delayMs: 0,
+      });
+    } else if (!original && busyLabels.length) {
+      procToken = beginProcessing(initialBusyText, initialBusySub, {
+        delayMs: 90,
+      });
+    } else if (!original) {
+      procToken = beginProcessing("正在刷新预览…", "处理完成前已暂时锁定操作", {
+        delayMs: 180,
+      });
     }
-    $("stage").replaceChildren(c);
-    viewport.bind(c);
-    c.classList.toggle("transparent", d.seo.transparent && d.format !== "jpeg");
+    try {
+      const next = previewQueue.then(() => {
+        if (v === version)
+          return render(current, idx, d, {
+            raw: original,
+            boxes,
+            metaOut,
+            onProgress: procToken
+              ? (text, sub) => updateProcessing(procToken, text, sub)
+              : null,
+          });
+      });
+      previewQueue = next.then(
+        () => {},
+        () => {},
+      );
+      const c = await next;
+      if (v !== version) {
+        if (c) c.width = 0;
+        return;
+      }
+      const eff = metaOut.effective || d;
+      if ($("eraseBox")) {
+        const effBoxes = (eff.cleanup?.regions || []).filter(
+          (r) => r.enabled,
+        ).length;
+        $("eraseBox").textContent = effBoxes
+          ? `框选消除 (${effBoxes})`
+          : "框选消除";
+      }
+      renderAiPlanBar(curFile, original);
+      $("stage").replaceChildren(c);
+      viewport.bind(c);
+      c.classList.toggle(
+        "transparent",
+        eff.seo.transparent && eff.format !== "jpeg",
+      );
 
-    drag.bind(c, routed ? {} : boxes);
-    if (!routed && !original) layers.bind(c, boxes);
-    const warnings = original ? [] : check(current, idx, d, boxes, c);
-    $("check").textContent = original
-      ? "原图"
-      : warnings.length
-        ? "⚠ " + warnings.join(" · ")
-        : d.size +
-          " × " +
-          d.size +
-          " px  ·  " +
-          d.format.toUpperCase() +
-          "  ·  " +
-          baseName(current, idx, d);
-    $("check").classList.toggle("warn", !!warnings.length);
-    $("check").title = $("check").textContent;
-    if (lastDevice() !== shownDevice) describeWeights();
+      drag.bind(c, routed ? {} : boxes);
+      if (!routed && !original) layers.bind(c, boxes);
+      const warnings = original ? [] : check(current, idx, eff, boxes, c);
+      const engineTags = [];
+      if (!original) {
+        if (metaOut.plan) engineTags.push("DeepSeek 规划");
+        const usingLocal = getBridgeConfig().enabled && getBridgeStatus()?.ok;
+        if (isAI(eff) && eff.workflow.includes("subject")) {
+          const m = resolveActiveCutoutModel(eff.model);
+          const mLabel = CUTOUT_MODEL_LABELS[m] || m;
+          engineTags.push((usingLocal ? "3090 " : "Web ") + mLabel);
+        }
+        if (activeRelight(eff.relight)) {
+          engineTags.push(
+            lastRelightEngine() === "ic-light" ? "IC-Light" : "2.5D打光",
+          );
+        }
+        const { bgRegions: effBg, inpaintRegions: effInpaint } =
+          splitCleanupRegions(eff.cleanup);
+        if (
+          effInpaint.length > 0 ||
+          (eff.cleanup?.autoText && eff.cleanup?.inpaintMode === "smart")
+        ) {
+          engineTags.push(usingLocal ? "Big-LaMa" : "MI-GAN/扩散");
+        } else if (effBg.length > 0) {
+          engineTags.push(`背景消除 ${effBg.length} 处`);
+        }
+      }
+      const engineSummary = engineTags.length ? "  ·  " + engineTags.join(" + ") : "";
+      $("check").textContent = original
+        ? "原图"
+        : warnings.length
+          ? "⚠ " + warnings.join(" · ")
+          : d.size +
+            " × " +
+            d.size +
+            " px  ·  " +
+            d.format.toUpperCase() +
+            "  ·  " +
+            baseName(current, idx, d) +
+            engineSummary;
+      $("check").classList.toggle("warn", !!warnings.length);
+      $("check").title = $("check").textContent;
+      if (lastDevice() !== shownDevice) describeWeights();
+    } finally {
+      if (procToken) endProcessing(procToken);
+    }
   } catch (e) {
     if (v === version) {
       $("stage").textContent = "预览失败 · " + e.message;
       $("check").textContent = "";
     }
   } finally {
-    if (v === version) $("busy").hidden = true;
+    if (v === version && !processingVisible) $("busy").hidden = true;
   }
 }
 $("edit").onchange = preview;
 $("rules").oninput = (e) => {
+  if (e.target.id === "scale" && $("scaleVal")) {
+    $("scaleVal").value = e.target.value + "%";
+  }
   if (e.target.id === "bgStyle") {
     if (val("bgStyle") === "radial-light") bg = "#eff1f5";
     else if (val("bgStyle") === "radial-dark") bg = "#1e2025";
@@ -1994,3 +2640,4 @@ $("save").onclick = async () => {
   }
 };
 colors();
+setupAiPlanner();

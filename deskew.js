@@ -269,25 +269,33 @@ export function applyDeskewCanvas(
 }
 
 export function setupDeskew(container, onChange) {
-  container.innerHTML = `<label><input type="checkbox" data-deskew="enabled">自动水平/垂直纠偏</label>
-    <div hidden style="display:grid;gap:10px">
-      <label>纠偏方向<select data-deskew="snap">
-        <option value="auto">自动（就近拉平/拉直）</option>
-        <option value="horizontal">水平拉平</option>
-        <option value="vertical">垂直拉直</option>
-      </select></label>
-      <label>最大纠偏角<input type="range" aria-label="最大允许纠偏角度" data-deskew="maxAngle" min="5" max="45" step="1"><output style="min-width:3em;text-align:right;font-variant-numeric:tabular-nums"></output></label>
-      <small>基于主零件主轴惯性矩自动摆正，正方/圆形件、多件均等套装与大角度斜拍构图会自动跳过。</small>
-    </div>`;
+  container.innerHTML = `<details class="panel-group">
+    <summary>自动纠偏 <small data-deskew-badge>未启用</small></summary>
+    <div class="panel-body">
+      <label><input type="checkbox" data-deskew="enabled">启用水平/垂直自动摆正</label>
+      <div hidden class="panel-sub">
+        <label>方向<select data-deskew="snap">
+          <option value="auto">自动就近</option>
+          <option value="horizontal">水平拉平</option>
+          <option value="vertical">垂直拉直</option>
+        </select></label>
+        <label class="slider-row"><span>最大角度</span><input type="range" aria-label="最大允许纠偏角度" data-deskew="maxAngle" min="5" max="45" step="1"><output></output></label>
+      </div>
+    </div>
+  </details>`;
 
+  const badge = container.querySelector("[data-deskew-badge]");
   const enabled = container.querySelector('[data-deskew="enabled"]');
-  const panel = container.querySelector("div");
+  const panel = container.querySelector(".panel-sub");
   const snap = container.querySelector('[data-deskew="snap"]');
   const maxAngle = container.querySelector('[data-deskew="maxAngle"]');
 
   function sync() {
     panel.hidden = !enabled.checked;
     maxAngle.nextElementSibling.value = maxAngle.value + "°";
+    if (badge) {
+      badge.textContent = enabled.checked ? `±${maxAngle.value}°` : "未启用";
+    }
   }
 
   function get() {

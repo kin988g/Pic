@@ -1083,25 +1083,27 @@ function formatMiB(bytes) {
 }
 
 export function setupUpscale(container, refresh) {
-  container.innerHTML = `<details class="upscale-panel">
-    <summary>AI 2× 超分与去噪 <small></small></summary>
-    <div class="upscale-body">
-      <label>超分模式<select data-upscale="mode">
+  container.innerHTML = `<details class="panel-group upscale-panel">
+    <summary>AI 2× 超分 <small></small></summary>
+    <div class="panel-body upscale-body">
+      <label>模式<select data-upscale="mode">
         <option value="off">关闭</option>
-        <option value="auto">低清原图自动 2× 超分</option>
+        <option value="auto">低清图自动 2×</option>
         <option value="on">始终 2× 超分</option>
       </select></label>
       <div class="upscale-fields" hidden>
-        <label>去噪强度<input type="range" aria-label="去噪强度" data-upscale="denoise" min="0" max="100" step="1"><output></output></label>
-        <small>低清图（长边低于输出 85%）自动触发 2× 超分，输出上限 2400 px；未载入 ONNX 时自动使用内置边缘定向超分。</small>
-        <div class="upscale-model">
-          <div class="upscale-model-actions">
-            <button type="button" data-upscale-load>载入本地 .onnx 模型</button>
-            <button type="button" data-upscale-clear hidden>移除模型</button>
+        <label class="slider-row"><span>去噪</span><input type="range" aria-label="去噪强度" data-upscale="denoise" min="0" max="100" step="1"><output></output></label>
+        <details class="subtle-more upscale-model">
+          <summary>手动导入 Web 超分模型</summary>
+          <div class="subtle-more-body">
+            <div class="upscale-model-actions">
+              <button type="button" data-upscale-load>导入 .onnx</button>
+              <button type="button" data-upscale-clear hidden>移除</button>
+            </div>
+            <input type="file" accept=".onnx" hidden data-upscale-file aria-label="载入本地超分 ONNX 模型">
+            <small data-upscale-status role="status"></small>
           </div>
-          <input type="file" accept=".onnx" hidden data-upscale-file aria-label="载入本地超分 ONNX 模型">
-          <small data-upscale-status role="status"></small>
-        </div>
+        </details>
       </div>
     </div>
   </details>`;
@@ -1124,7 +1126,11 @@ export function setupUpscale(container, refresh) {
     const active = mode !== "off";
     fields.hidden = !active;
     denoiseEl.nextElementSibling.value = denoiseEl.value + "%";
-    const engineSuffix = modelInfo ? " · ONNX" : "";
+    const engineSuffix = hasBridgeCapability("upscale")
+      ? " · 3090"
+      : modelInfo
+        ? " · ONNX"
+        : "";
     badge.textContent =
       mode === "auto"
         ? "自动 2×" + engineSuffix

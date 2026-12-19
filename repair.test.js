@@ -95,3 +95,27 @@ test("repair handles frame margins and rejects ambiguous edges without writing",
     assert.equal(ctx.output, undefined);
   }
 });
+
+test("repairGradient supports non-square rectangular images with separate imgW and imgH", () => {
+  const imgW = 48;
+  const imgH = 24;
+  const grad = (x, y) => [20 + 3 * x, 220 - 4 * y, 100 + x + y, 255];
+  const ctx = {
+    getImageData(x, y, w, h) {
+      assert.ok(x >= 0 && y >= 0 && x + w <= imgW && y + h <= imgH);
+      const patch = this.createImageData(w, h);
+      for (let j = 0; j < h; j++)
+        for (let i = 0; i < w; i++)
+          patch.data.set(grad(x + i, y + j), 4 * (w * j + i));
+      return patch;
+    },
+    createImageData(width, height) {
+      return { width, height, data: new Uint8ClampedArray(4 * width * height) };
+    },
+    putImageData(patch, x, y) {
+      this.output = { patch, x, y };
+    },
+  };
+  assert.equal(repairGradient(ctx, 28, 6, 12, 10, imgW, imgH), true);
+  assert.deepEqual(ctx.output.patch, ctx.getImageData(28, 6, 12, 10));
+});

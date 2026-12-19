@@ -18,9 +18,9 @@ function edge(ctx, x, y, w, h) {
   return filtered;
 }
 
-export function repairGradient(ctx, x, y, w, h, size) {
-  const vertical = y > 0 && y + h < size;
-  const horizontal = x > 0 && x + w < size;
+export function repairGradient(ctx, x, y, w, h, imgW, imgH = imgW) {
+  const vertical = y > 0 && y + h < imgH;
+  const horizontal = x > 0 && x + w < imgW;
   if (!vertical && !horizontal) return false;
   const top = vertical && edge(ctx, x, y - 1, w, 1);
   const bottom = vertical && edge(ctx, x, y + h, w, 1);

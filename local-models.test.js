@@ -49,6 +49,7 @@ test("classifyLocalPackEntry routes cutout, inpaint, upscale, and text-det ONNX 
 
 test("selectSyncPlan orders IS-Net first and picks compact models per engine slot", () => {
   const entries = [
+    { file: "birefnet-hr-matting-fp16.onnx", bytes: 450e6 },
     { file: "ben2-fp16.onnx", bytes: 209e6 },
     { file: "isnet-general-use.onnx", bytes: 170e6 },
     { file: "lama_fp32.onnx", bytes: 198e6 },
@@ -60,6 +61,11 @@ test("selectSyncPlan orders IS-Net first and picks compact models per engine slo
     .filter(Boolean);
 
   const fullPlan = selectSyncPlan(entries, { gpu: { f16: true } });
+  // 2048px BiRefNet-HR is reserved for RTX 3090 sidecar and excluded from browser Cache Storage sync
+  assert.equal(
+    fullPlan.some((x) => x.variant === "birefnet-hr-local"),
+    false,
+  );
   assert.equal(fullPlan[0].file, "isnet-general-use.onnx");
   assert.equal(fullPlan[1].file, "ben2-fp16.onnx");
   assert.equal(

@@ -11,7 +11,7 @@ export const DEFAULT_BRIDGE_CONFIG = Object.freeze({
   enabled: false,
   endpoint: "http://127.0.0.1:7865",
   token: "",
-  timeoutMs: 30_000,
+  timeoutMs: 45_000,
 });
 
 let runtimeConfig = loadStoredBridgeConfig();

@@ -23,9 +23,86 @@ const engines = {};
 let counter = 0;
 const memo = {};
 function resetCache(model) {
-  memo[model] = { masks: new WeakMap(), kits: new WeakMap() };
+  memo[model] = {
+    masks: new WeakMap(),
+    kits: new WeakMap(),
+    sidecar: new WeakMap(),
+    sidecarKits: new WeakMap(),
+  };
 }
 Object.keys(models).forEach(resetCache);
+
+// Compute aspect-ratio-preserving letterbox rect inside a square target canvas.
+export function computeLetterbox(srcW, srcH, targetSize) {
+  const w = Math.max(1, Math.round(srcW || 1));
+  const h = Math.max(1, Math.round(srcH || 1));
+  const size = Math.max(1, Math.round(targetSize || 1));
+  if (w === h) return { x: 0, y: 0, w: size, h: size };
+  const scale = size / Math.max(w, h);
+  const drawW = Math.max(1, Math.min(size, Math.round(w * scale)));
+  const drawH = Math.max(1, Math.min(size, Math.round(h * scale)));
+  const x = Math.floor((size - drawW) / 2);
+  const y = Math.floor((size - drawH) / 2);
+  return { x, y, w: drawW, h: drawH };
+}
+
+// Compute native-aspect dimensions for RTX 3090 sidecar cutout (up to 2560px
+// longest side so 2048px BiRefNet-HR + Two-Stage Crop-Zoom receive full detail).
+export function computeSidecarDims(srcW, srcH, maxSide = 2560) {
+  const w = Math.max(1, Math.round(srcW || 1));
+  const h = Math.max(1, Math.round(srcH || 1));
+  const cap = Math.max(256, Math.round(maxSide || 2560));
+  const longest = Math.max(w, h);
+  if (longest <= cap) return { width: w, height: h };
+  const scale = cap / longest;
+  return {
+    width: Math.max(1, Math.round(w * scale)),
+    height: Math.max(1, Math.round(h * scale)),
+  };
+}
+
+function drawLetterboxed(canvas, ctx, img, size, box) {
+  ctx.fillStyle = "white";
+  ctx.fillRect(0, 0, size, size);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(img, box.x, box.y, box.w, box.h);
+  // Seamless edge-replication padding avoids hard artificial bars on studio gradients.
+  if (box.y > 0) {
+    ctx.drawImage(canvas, box.x, box.y, box.w, 1, box.x, 0, box.w, box.y);
+  }
+  const bottomY = box.y + box.h;
+  if (bottomY < size) {
+    ctx.drawImage(
+      canvas,
+      box.x,
+      bottomY - 1,
+      box.w,
+      1,
+      box.x,
+      bottomY,
+      box.w,
+      size - bottomY,
+    );
+  }
+  if (box.x > 0) {
+    ctx.drawImage(canvas, box.x, 0, 1, size, 0, 0, box.x, size);
+  }
+  const rightX = box.x + box.w;
+  if (rightX < size) {
+    ctx.drawImage(
+      canvas,
+      rightX - 1,
+      0,
+      1,
+      size,
+      rightX,
+      0,
+      size - rightX,
+      size,
+    );
+  }
+}
 
 const HD_ENGINE = "cutout-hd";
 const isHDModel = (model) => (models[model]?.size ?? 0) >= 1024;
@@ -123,6 +200,7 @@ function accept(id, blob) {
 const commercialTargetMap = {
   isnet: "isnet-local",
   birefnet: "birefnet-local",
+  "birefnet-hr": "birefnet-hr-local",
   ben2: "ben2-local",
 };
 
@@ -272,6 +350,8 @@ const missingPrompt = {
     "请先在「本地抠图模型」中载入可商用 IS-Net（isnet-general-use.onnx）",
   birefnet:
     "请先在「本地抠图模型」中载入可商用 BiRefNet-lite（birefnet*.onnx）",
+  "birefnet-hr":
+    "BiRefNet-HR 2K 需连接本机 3090 GPU 服务（或载入 birefnet-hr*.onnx）",
   ben2: "请先在「本地抠图模型」中载入可商用 BEN2（ben2*.onnx）",
   rmbg: "请先在「本地抠图模型」中下载或载入 RMBG-1.4",
 };
@@ -413,20 +493,22 @@ async function compositeHD(img, mask, output) {
 
 // Only augment saliency when the border gives consistent evidence of a
 // light, neutral studio background. Busy scenes retain the single mask.
-function backdrop(rgba, size) {
+function backdrop(rgba, width, height = width) {
   const samples = [];
-  for (let y = 0; y < size; y++)
-    for (let x = 0; x < size; x++) {
-      if (x > 2 && y > 2 && x < size - 3 && y < size - 3) continue;
-      const offset = (y * size + x) * 4;
+  for (let y = 0; y < height; y++)
+    for (let x = 0; x < width; x++) {
+      if (x > 2 && y > 2 && x < width - 3 && y < height - 3) continue;
+      const offset = (y * width + x) * 4;
       const r = rgba[offset],
         g = rgba[offset + 1],
         b = rgba[offset + 2];
       if (Math.max(r, g, b) - Math.min(r, g, b) <= 24)
         samples.push((r + g + b) / 3);
     }
-  const count = size * size - (size - 6) ** 2;
-  if (samples.length < count * 0.85) return null;
+  const innerW = Math.max(0, width - 6);
+  const innerH = Math.max(0, height - 6);
+  const count = width * height - innerW * innerH;
+  if (count <= 0 || samples.length < count * 0.85) return null;
   samples.sort((a, b) => a - b);
   if (samples[Math.floor(samples.length * 0.1)] < 175) return null;
   const median = samples[Math.floor(samples.length * 0.5)];
@@ -435,7 +517,7 @@ function backdrop(rgba, size) {
     : null;
 }
 async function enrich(primary, rgba, size, model) {
-  const gray = backdrop(rgba, size);
+  const gray = backdrop(rgba, size, size);
   if (gray === null) return primary;
   const extra = new Uint8ClampedArray(rgba.length);
   const gain = new Float32Array(primary.length);
@@ -463,6 +545,70 @@ async function enrich(primary, rgba, size, model) {
     combined[i] = Math.max(primary[i], gain[i] * residual[i]);
   return combined;
 }
+
+async function runSidecarCutout(
+  rgba,
+  width,
+  height,
+  model,
+  { cropZoom = true } = {},
+) {
+  const bridge = await invokeBridgeTask("cutout", {
+    width,
+    height,
+    model,
+    cropZoom,
+    decontaminate: true,
+    rgbaBase64: bytesToBase64(rgba),
+  });
+  if (!bridge || bridge.rgba.length !== width * height * 4) return null;
+  device = bridge.provider?.includes("CUDA") ? "cuda" : "sidecar";
+  return { width: bridge.width, height: bridge.height, rgba: bridge.rgba };
+}
+
+async function enrichSidecar(primaryResult, srcRgba, model) {
+  if (!primaryResult) return null;
+  const { width, height, rgba: primaryRgba } = primaryResult;
+  const gray = backdrop(srcRgba, width, height);
+  if (gray === null) return primaryResult;
+  const n = width * height;
+  const extra = new Uint8ClampedArray(srcRgba.length);
+  const gain = new Float32Array(n);
+  let pixels = 0;
+  for (let i = 0; i < n; i++) {
+    const offset = i * 4;
+    const pa = primaryRgba[offset + 3];
+    const distance = Math.max(
+      Math.abs(srcRgba[offset] - gray),
+      Math.abs(srcRgba[offset + 1] - gray),
+      Math.abs(srcRgba[offset + 2] - gray),
+    );
+    const strength = Math.max(0, Math.min(1, (distance - 25) / 23));
+    gain[i] = strength;
+    if (strength > 0.75 && pa < 64) pixels++;
+    const mix = strength * Math.max(0, 1 - pa / 80);
+    for (let c = 0; c < 3; c++)
+      extra[offset + c] = gray + (srcRgba[offset + c] - gray) * mix;
+    extra[offset + 3] = 255;
+  }
+  if (pixels < n * 0.002 || pixels > n * 0.45) return primaryResult;
+  const residual = await runSidecarCutout(extra, width, height, model);
+  if (!residual) return primaryResult;
+  const combined = new Uint8ClampedArray(primaryRgba);
+  for (let i = 0; i < n; i++) {
+    const off = i * 4;
+    const pa = primaryRgba[off + 3];
+    const ra = Math.round(gain[i] * residual.rgba[off + 3]);
+    if (ra > pa) {
+      combined[off] = residual.rgba[off];
+      combined[off + 1] = residual.rgba[off + 1];
+      combined[off + 2] = residual.rgba[off + 2];
+      combined[off + 3] = ra;
+    }
+  }
+  return { width, height, rgba: combined };
+}
+
 export async function cutout(
   file,
   multi = false,
@@ -471,16 +617,104 @@ export async function cutout(
   model = "lite",
 ) {
   if (!Object.hasOwn(models, model)) throw Error("未知的抠图模型");
-  const { masks, kits } = memo[model];
+  const { masks, kits, sidecar, sidecarKits } = memo[model];
   const img = decoded ?? (await decodePhoto(file));
-  const { size } = models[model],
-    mask = document.createElement("canvas");
+  const outW = img.naturalWidth || img.width;
+  const outH = img.naturalHeight || img.height;
+
+  // RTX 3090 Sidecar native-aspect high-resolution path:
+  // Preserves exact aspect ratio up to 2560px (zero squashing) and applies
+  // 2048px BiRefNet-HR + BEN2 shadow-gated consensus fusion + Foreground Color Decontamination.
+  // In kit/multi-part mode, disable Crop-Zoom so edge-scattered parts receive full-frame 2K
+  // attention, and skip legacy u2netp shadow-re-run enrichment (which re-adds table shadows).
+  if (isHDModel(model) && hasBridgeCapability("cutout", model)) {
+    const { width: sendW, height: sendH } = computeSidecarDims(outW, outH, 2560);
+    const cacheMap = multi ? sidecarKits : sidecar;
+    if (!cacheMap.has(file)) {
+      const work = document.createElement("canvas");
+      work.width = sendW;
+      work.height = sendH;
+      const wctx = work.getContext("2d", { willReadFrequently: true });
+      wctx.imageSmoothingEnabled = true;
+      wctx.imageSmoothingQuality = "high";
+      wctx.drawImage(img, 0, 0, sendW, sendH);
+      const srcRgba = wctx.getImageData(0, 0, sendW, sendH).data;
+      work.width = 0;
+      cacheMap.set(
+        file,
+        runSidecarCutout(srcRgba, sendW, sendH, model, {
+          cropZoom: !multi,
+        })
+          .then((res) => {
+            if (!res) cacheMap.delete(file);
+            return res;
+          })
+          .catch((e) => {
+            cacheMap.delete(file);
+            throw e;
+          }),
+      );
+    }
+    const sidecarResult = await cacheMap.get(file);
+    if (sidecarResult) {
+      const output = document.createElement("canvas");
+      output.width = outW;
+      output.height = outH;
+      const g = output.getContext("2d");
+      if (
+        !hd &&
+        sidecarResult.width === outW &&
+        sidecarResult.height === outH
+      ) {
+        g.putImageData(
+          new ImageData(
+            new Uint8ClampedArray(sidecarResult.rgba),
+            outW,
+            outH,
+          ),
+          0,
+          0,
+        );
+        return output;
+      }
+      const maskCanvas = document.createElement("canvas");
+      maskCanvas.width = sidecarResult.width;
+      maskCanvas.height = sidecarResult.height;
+      const mctx = maskCanvas.getContext("2d");
+      mctx.putImageData(
+        new ImageData(
+          new Uint8ClampedArray(sidecarResult.rgba),
+          sidecarResult.width,
+          sidecarResult.height,
+        ),
+        0,
+        0,
+      );
+      if (hd) {
+        await compositeHD(img, maskCanvas, output);
+        maskCanvas.width = 0;
+        return output;
+      }
+      g.drawImage(img, 0, 0);
+      g.globalCompositeOperation = "destination-in";
+      g.imageSmoothingQuality = "high";
+      g.drawImage(maskCanvas, 0, 0, outW, outH);
+      g.globalCompositeOperation = "source-over";
+      maskCanvas.width = 0;
+      return output;
+    }
+    sidecar.delete(file);
+    sidecarKits.delete(file);
+  }
+
+  // Browser WebGPU / WASM path with aspect-ratio-preserving edge letterbox.
+  const { size } = models[model];
+  const box = computeLetterbox(outW, outH, size);
+  const mask = document.createElement("canvas");
   mask.width = mask.height = size;
   const ctx = mask.getContext("2d");
   if (!masks.has(file) || (multi && !kits.has(file))) {
-    ctx.fillStyle = "white";
-    ctx.fillRect(0, 0, size, size);
-    ctx.drawImage(img, 0, 0, size, size);
+    drawLetterboxed(mask, ctx, img, size, box);
     const rgba = ctx.getImageData(0, 0, size, size).data;
     if (!masks.has(file))
       masks.set(
@@ -507,18 +741,29 @@ export async function cutout(
   const matte = ctx.createImageData(size, size);
   for (let i = 0; i < alpha.length; i++) matte.data[4 * i + 3] = alpha[i];
   ctx.putImageData(matte, 0, 0);
+
   const output = document.createElement("canvas");
-  output.width = img.naturalWidth || img.width;
-  output.height = img.naturalHeight || img.height;
+  output.width = outW;
+  output.height = outH;
   const g = output.getContext("2d");
   if (hd) {
-    await compositeHD(img, mask, output);
+    let hdMask = mask;
+    if (box.x !== 0 || box.y !== 0 || box.w !== size || box.h !== size) {
+      hdMask = document.createElement("canvas");
+      hdMask.width = box.w;
+      hdMask.height = box.h;
+      hdMask
+        .getContext("2d")
+        .drawImage(mask, box.x, box.y, box.w, box.h, 0, 0, box.w, box.h);
+    }
+    await compositeHD(img, hdMask, output);
+    if (hdMask !== mask) hdMask.width = 0;
     return output;
   }
   g.drawImage(img, 0, 0);
   g.globalCompositeOperation = "destination-in";
   g.imageSmoothingQuality = "high";
-  g.drawImage(mask, 0, 0, output.width, output.height);
+  g.drawImage(mask, box.x, box.y, box.w, box.h, 0, 0, outW, outH);
   g.globalCompositeOperation = "source-over";
   return output;
 }

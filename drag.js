@@ -15,19 +15,22 @@ function normalize(value) {
 
 // Keep pointer capture on the stage because each preview replaces its canvas.
 export function setupDrag(container, stage, refresh) {
-  container.innerHTML = `
-    <strong>拖拽排版</strong>
-    <label>移动图层
-      <select aria-label="移动图层">
-        <option value="">自动选择</option>
-        <option value="subject">商品</option>
-        <option value="text">文字</option>
-        <option value="logo">Logo</option>
-      </select>
-      <button type="button">复位</button>
-    </label>
-    <div class="drag-numeric"><label>X <input aria-label="水平偏移" type="number" min="-100" max="100" step="0.1">%</label><label>Y <input aria-label="垂直偏移" type="number" min="-100" max="100" step="0.1">%</label></div>
- <small>偏移按画布百分比计算，自动模式显示商品偏移。拖动吸附边缘和中心，按住 Alt 可关闭吸附。</small>`;
+  container.innerHTML = `<details class="panel-group">
+    <summary>位置偏移 <small data-drag-badge>居中</small></summary>
+    <div class="panel-body">
+      <label>图层
+        <select aria-label="移动图层">
+          <option value="">自动选择</option>
+          <option value="subject">商品</option>
+          <option value="text">文字</option>
+          <option value="logo">Logo</option>
+        </select>
+        <button type="button">复位</button>
+      </label>
+      <div class="drag-numeric"><label>X <input aria-label="水平偏移" type="number" min="-100" max="100" step="0.1">%</label><label>Y <input aria-label="垂直偏移" type="number" min="-100" max="100" step="0.1">%</label></div>
+    </div>
+  </details>`;
+  const dragBadge = container.querySelector("[data-drag-badge]");
   const select = container.querySelector("select");
   const reset = container.querySelector("button");
   const guide = document.createElement("div");
@@ -44,6 +47,12 @@ export function setupDrag(container, stage, refresh) {
       if (input !== document.activeElement)
         input.value = Number((offsets[active][i] * 100).toFixed(1));
     });
+    if (dragBadge) {
+      const moved = layers.some(
+        (k) => Math.abs(offsets[k][0]) > 0.001 || Math.abs(offsets[k][1]) > 0.001,
+      );
+      dragBadge.textContent = moved ? "已微调" : "默认";
+    }
   }
   inputs.forEach((input, i) => {
     input.oninput = () => {

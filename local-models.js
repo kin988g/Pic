@@ -74,7 +74,9 @@ export function selectSyncPlan(entries, opts = {}) {
   const seenSlots = new Set();
   const seenCutout = new Set();
 
-  const cutouts = entries.filter((e) => e.slot === "cutout");
+  const cutouts = entries.filter(
+    (e) => e.slot === "cutout" && e.variant !== "birefnet-hr-local",
+  );
   // Prioritize IS-Net (WebGPU + WASM universal), then BiRefNet, then BEN2
   const cutoutRank = { "isnet-local": 0, "birefnet-local": 1, "ben2-local": 2 };
   cutouts.sort(

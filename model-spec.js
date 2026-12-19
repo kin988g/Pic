@@ -37,6 +37,13 @@ export const models = {
     label: "BiRefNet-lite 高精度（可商用）",
     norm: "imagenet",
   },
+  "birefnet-hr": {
+    size: 2048,
+    license: "MIT",
+    commercial: true,
+    label: "BiRefNet-HR 2K 旗舰（可商用）",
+    norm: "imagenet",
+  },
   ben2: {
     size: 1024,
     license: "MIT",
@@ -76,6 +83,16 @@ export const variants = {
     label: "BiRefNet-lite 高精度（本地）",
     cacheKey: "https://pic-local.invalid/models/birefnet-local.onnx",
     gpu: true,
+    local: true,
+    license: "MIT",
+    commercial: true,
+  },
+  "birefnet-hr-local": {
+    model: "birefnet-hr",
+    label: "BiRefNet-HR 2K 旗舰（本地）",
+    cacheKey: "https://pic-local.invalid/models/birefnet-hr-local.onnx",
+    gpu: true,
+    f16: true,
     local: true,
     license: "MIT",
     commercial: true,
@@ -161,6 +178,7 @@ export function classifyLocalModel(fileName, bytes, sha256) {
   )
     return undefined;
   if (/ben[-_]?2/i.test(base)) return "ben2-local";
+  if (/birefnet[-_]?hr/i.test(base)) return "birefnet-hr-local";
   if (/birefnet/i.test(base)) return "birefnet-local";
   if (/is[-_]?net/i.test(base)) return "isnet-local";
   return undefined;
